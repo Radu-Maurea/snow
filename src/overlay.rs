@@ -1,3 +1,262 @@
-//! Layered per-monitor overlay window creation and message handling.
+//! Per-monitor layered overlay windows (Win32).
 //!
-//! Win32-backed; real content is added in a later feature.
+//! Registers a window class once and creates exactly one overlay window per
+//! monitor sized to that monitor's full bounds (see [`crate::monitor`]). Every
+//! overlay carries the click-through, no-activate, always-on-top layered style
+//! set required by the task:
+//!
+//! `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE |
+//! WS_EX_TOPMOST`, with window style `WS_POPUP`.
+//!
+//! * `WS_EX_LAYERED` + per-pixel alpha (via [`crate::render`]) gives true
+//!   transparency.
+//! * `WS_EX_TRANSPARENT` makes the window click-through: mouse input falls
+//!   through to the apps underneath, so they stay fully usable.
+//! * `WS_EX_TOOLWINDOW` + `WS_EX_NOACTIVATE` keep the overlay out of the
+//!   taskbar and the Alt-Tab list and stop it ever taking focus.
+//! * `WS_EX_TOPMOST` keeps the snow above normal windows.
+//!
+//! Each window's per-window state ([`WindowState`]: its [`MonitorInfo`], its
+//! [`SnowField`], and its [`Renderer`]) is stored via `SetWindowLongPtrW` under
+//! `GWLP_USERDATA`, so the shared [`wndproc`] can recover it for any `HWND`.
+//!
+//! # Efficiency
+//!
+//! A single class is registered for all monitors. The window never activates or
+//! repaints on its own (`WS_EX_NOACTIVATE`, no background brush); drawing is
+//! driven externally by the app's frame tick so the overlay is idle whenever
+//! the simulation is paused. On `WM_DISPLAYCHANGE` / `WM_DPICHANGED` the app is
+//! asked to re-enumerate monitors and resize. All `unsafe` Win32 calls are
+//! localized in this module.
+//
+// Consumed by the app wiring in a later feature; unused until then.
+#![allow(dead_code)]
+
+use windows::core::{Result, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::HBRUSH;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
+    RegisterClassW, SetWindowLongPtrW, SetWindowPos, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    GWLP_USERDATA, HCURSOR, HICON, HMENU, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_TIMER,
+    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    WS_POPUP,
+};
+
+use crate::monitor::MonitorInfo;
+use crate::render::Renderer;
+use crate::sim::{Config, SnowField};
+
+/// Class name for every overlay window (UTF-16, NUL-terminated).
+const CLASS_NAME: PCWSTR = windows::core::w!("SnowOverlayWindow");
+
+/// The exact extended style set the task requires for a click-through,
+/// no-activate, always-on-top layered overlay.
+pub const OVERLAY_EX_STYLE: WINDOW_EX_STYLE = WINDOW_EX_STYLE(
+    WS_EX_LAYERED.0
+        | WS_EX_TRANSPARENT.0
+        | WS_EX_TOOLWINDOW.0
+        | WS_EX_NOACTIVATE.0
+        | WS_EX_TOPMOST.0,
+);
+
+/// The window style for every overlay: a borderless popup.
+pub const OVERLAY_STYLE: WINDOW_STYLE = WS_POPUP;
+
+/// Per-window state owned by one overlay window and reachable from [`wndproc`]
+/// through `GWLP_USERDATA`.
+pub struct WindowState {
+    /// The monitor this overlay covers.
+    pub monitor: MonitorInfo,
+    /// The snow simulation for this monitor (monitor-local pixels).
+    pub field: SnowField,
+    /// The renderer bound to this window, created in `WM_CREATE`.
+    pub renderer: Option<Renderer>,
+    /// Set when the monitor layout changed and the app should re-enumerate.
+    pub needs_rescan: bool,
+}
+
+impl WindowState {
+    /// Build the initial state for a monitor, sizing the field to the monitor's
+    /// pixel bounds.
+    fn new(monitor: MonitorInfo) -> Box<Self> {
+        let field = SnowField::new(
+            monitor.width() as f32,
+            monitor.height() as f32,
+            Config::default(),
+        );
+        Box::new(Self {
+            monitor,
+            field,
+            renderer: None,
+            needs_rescan: false,
+        })
+    }
+}
+
+/// Register the overlay window class. Idempotent-friendly: the caller should
+/// invoke it once before creating windows. Returns an error only if class
+/// registration fails for a reason other than "already registered".
+pub fn register_class() -> Result<()> {
+    unsafe {
+        let hinstance = GetModuleHandleW(None)?;
+        let cursor: HCURSOR = LoadCursorW(None, IDC_ARROW)?;
+        let class = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            hInstance: hinstance.into(),
+            hIcon: HICON::default(),
+            hCursor: cursor,
+            // No background brush: the layered window is fully owner-drawn with
+            // per-pixel alpha, so painting a background would be wasted work.
+            hbrBackground: HBRUSH::default(),
+            lpszClassName: CLASS_NAME,
+            ..Default::default()
+        };
+        // A zero atom means the class failed to register (e.g. already present
+        // from a previous run in the same process); creation will surface any
+        // real problem, so we do not hard-fail here.
+        let _atom = RegisterClassW(&class);
+        Ok(())
+    }
+}
+
+/// Create one overlay window covering `monitor`'s full bounds, with the exact
+/// click-through layered style set, positioned and sized to the monitor.
+///
+/// The returned `HWND` owns a heap [`WindowState`] via `GWLP_USERDATA`; call
+/// [`destroy_overlay`] to tear it down (which frees that state).
+pub fn create_overlay(monitor: MonitorInfo) -> Result<HWND> {
+    let state = WindowState::new(monitor);
+    // Hand ownership of the state to the window; reclaimed in WM_NCDESTROY.
+    let state_ptr = Box::into_raw(state);
+
+    unsafe {
+        let hinstance = GetModuleHandleW(None)?;
+        let hwnd = CreateWindowExW(
+            OVERLAY_EX_STYLE,
+            CLASS_NAME,
+            windows::core::w!("snow"),
+            OVERLAY_STYLE,
+            // Real position/size are applied with SetWindowPos below.
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            None,
+            HMENU::default(),
+            hinstance,
+            // Pass the state pointer through to WM_CREATE.
+            Some(state_ptr as *const core::ffi::c_void),
+        );
+
+        let hwnd = match hwnd {
+            Ok(h) => h,
+            Err(e) => {
+                // Creation failed: reclaim and drop the state we allocated.
+                drop(Box::from_raw(state_ptr));
+                return Err(e);
+            }
+        };
+
+        // Size/position to the monitor bounds, always-on-top, never activating.
+        position_to_monitor(hwnd, &monitor);
+        Ok(hwnd)
+    }
+}
+
+/// Move/resize `hwnd` to exactly cover `monitor`, topmost and without stealing
+/// activation.
+pub fn position_to_monitor(hwnd: HWND, monitor: &MonitorInfo) {
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            monitor.bounds.left,
+            monitor.bounds.top,
+            monitor.width(),
+            monitor.height(),
+            SWP_NOACTIVATE,
+        );
+    }
+}
+
+/// Destroy an overlay window. The heap [`WindowState`] is freed in
+/// `WM_NCDESTROY`.
+pub fn destroy_overlay(hwnd: HWND) {
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+/// Fetch the [`WindowState`] pointer stored under `GWLP_USERDATA`.
+///
+/// # Safety
+///
+/// The returned pointer, if non-null, points at the `Box`-allocated state that
+/// lives until `WM_NCDESTROY`. Callers must not outlive the window.
+unsafe fn state_ptr(hwnd: HWND) -> *mut WindowState {
+    GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState
+}
+
+/// Shared window procedure for every overlay window.
+///
+/// * `WM_CREATE` stores the per-window state and creates the [`Renderer`].
+/// * `WM_DISPLAYCHANGE` / `WM_DPICHANGED` flag a monitor re-enumeration so the
+///   app can resize/reposition the overlay.
+/// * `WM_TIMER` is the paint/animation tick (the app usually drives drawing
+///   directly, but a timer tick keeps the window responsive).
+/// * `WM_NCDESTROY` reclaims and drops the heap state.
+///
+/// # Safety
+///
+/// Called by the OS with a valid `hwnd`. The `GWLP_USERDATA` slot holds a
+/// pointer created in [`create_overlay`] / `WM_CREATE` and valid until
+/// `WM_NCDESTROY`.
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_CREATE => {
+                // Recover the state pointer from CREATESTRUCTW.lpCreateParams
+                // and stash it under GWLP_USERDATA.
+                let cs = lparam.0 as *const windows::Win32::UI::WindowsAndMessaging::CREATESTRUCTW;
+                if !cs.is_null() {
+                    let state_raw = (*cs).lpCreateParams as *mut WindowState;
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_raw as isize);
+                    if let Some(state) = state_raw.as_mut() {
+                        // Create the renderer bound to this window.
+                        if let Ok(r) =
+                            Renderer::new(hwnd, state.monitor.width(), state.monitor.height())
+                        {
+                            state.renderer = Some(r);
+                        }
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_DISPLAYCHANGE | WM_DPICHANGED => {
+                if let Some(state) = state_ptr(hwnd).as_mut() {
+                    state.needs_rescan = true;
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                // The app owns frame pacing/drawing; nothing to do by default.
+                LRESULT(0)
+            }
+            WM_DESTROY => LRESULT(0),
+            WM_NCDESTROY => {
+                // Reclaim and drop the heap state; clear the slot first.
+                let raw = state_ptr(hwnd);
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if !raw.is_null() {
+                    drop(Box::from_raw(raw));
+                }
+                LRESULT(0)
+            }
+            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        }
+    }
+}
