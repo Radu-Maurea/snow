@@ -7,6 +7,12 @@ edition = "2021"
 name = "snow"
 path = "src/main.rs"
 
+[dependencies]
+# Small, cross-platform, dependency-free RNG used by the platform-independent
+# snow simulation. Kept outside the cfg(windows) target table on purpose so the
+# physics compiles and is unit-tested on the Linux host.
+fastrand = "2"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",
