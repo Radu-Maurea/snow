@@ -54,8 +54,9 @@ target\release\snow.exe
 
 Snow starts immediately on every display. Click the tray icon to open the menu:
 *Toggle snow* pauses or resumes the effect, *Quit* removes the icon and exits.
-The release profile builds with `windows_subsystem = "windows"` so no console
-window appears.
+Every Windows build sets `windows_subsystem = "windows"` so no console window
+appears (debug or release). Fatal startup errors are reported with a message
+box rather than written to a console, which does not exist for a windowed app.
 
 ## Efficiency design
 

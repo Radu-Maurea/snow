@@ -257,14 +257,49 @@ fn advance_and_render(
     }
 }
 
-/// Destroy the current overlays and recreate them from a fresh monitor
-/// enumeration (resolution / DPI / topology change).
+/// Reconcile the overlays with a fresh monitor enumeration after a
+/// resolution / DPI / topology change.
+///
+/// When the monitor set still lines up with the existing overlays (same count,
+/// same monitor handles in order) each overlay is resized in place via
+/// [`overlay::resize_overlay`], which rescales its [`SnowField`] and renderer
+/// surface so accumulated snow is preserved across a resolution or DPI change.
+/// Only when the topology actually changed (a display added/removed, or handles
+/// reordered) does it fall back to a full teardown and recreate.
 fn rebuild_overlays(overlays: &mut Vec<HWND>) {
+    let monitors = enumerate_monitors();
+
+    if can_resize_in_place(overlays, &monitors) {
+        for (&hwnd, &monitor) in overlays.iter().zip(monitors.iter()) {
+            overlay::resize_overlay(hwnd, monitor);
+        }
+        return;
+    }
+
+    // Topology changed: tear everything down and recreate from scratch.
     for &hwnd in overlays.iter() {
         overlay::destroy_overlay(hwnd);
     }
     overlays.clear();
-    *overlays = create_overlays();
+    *overlays = monitors
+        .into_iter()
+        .filter_map(|m| overlay::create_overlay(m).ok())
+        .collect();
+}
+
+/// True when every existing overlay maps one-to-one, in order, to a monitor in
+/// the fresh enumeration (same count and same `HMONITOR` handles). In that case
+/// the overlays can be resized in place instead of rebuilt, preserving piles.
+fn can_resize_in_place(overlays: &[HWND], monitors: &[crate::monitor::MonitorInfo]) -> bool {
+    if overlays.len() != monitors.len() || overlays.is_empty() {
+        return false;
+    }
+    overlays.iter().zip(monitors.iter()).all(|(&hwnd, monitor)| {
+        unsafe {
+            overlay::with_state(hwnd, |state| state.monitor.handle == monitor.handle)
+        }
+        .unwrap_or(false)
+    })
 }
 
 /// Check every overlay's `needs_rescan` flag (set by its wndproc on

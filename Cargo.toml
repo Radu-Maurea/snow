@@ -39,3 +39,10 @@ lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# Abort on panic in debug builds too. The `extern "system"` Win32 callbacks
+# (wndproc, owner_wndproc, enum_proc, monitor_proc) run Rust code that can
+# panic, and unwinding across the FFI boundary into the Win32 caller is
+# undefined behavior. Aborting keeps every profile sound, not just release.
+[profile.dev]
+panic = "abort"

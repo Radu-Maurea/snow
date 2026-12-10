@@ -184,11 +184,24 @@ impl Renderer {
     }
 
     /// Rasterize every renderable item in `field` into the buffer.
+    ///
+    /// The mutable pixel slice and the buffer dimensions are resolved once here
+    /// and handed to the per-primitive rasterizers, so the inner blend loop
+    /// never re-derives the slice or re-null-checks the surface per pixel.
     pub fn draw(&mut self, field: &SnowField) {
+        let (width, height) = (self.width, self.height);
+        if self.pixels.is_null() || width <= 0 || height <= 0 {
+            return;
+        }
+        // SAFETY: `pixels` points at a DIB of exactly `width * height` BGRA
+        // entries and lives as long as `bitmap`; checked non-null above.
+        let buf = unsafe {
+            std::slice::from_raw_parts_mut(self.pixels, (width as usize) * (height as usize))
+        };
         for item in field.renderables() {
             match item {
                 Renderable::Flake { pos, radius } => {
-                    self.draw_flake(pos.x, pos.y, radius);
+                    draw_flake(buf, width, height, pos.x, pos.y, radius);
                 }
                 Renderable::Pile {
                     left,
@@ -196,77 +209,8 @@ impl Renderer {
                     top_y,
                     base_y,
                 } => {
-                    self.draw_pile(left, right, top_y, base_y);
+                    draw_pile(buf, width, height, left, right, top_y, base_y);
                 }
-            }
-        }
-    }
-
-    /// Blend a single premultiplied white sample into the pixel at `(x, y)`
-    /// with coverage `alpha` in `0..=1`. Uses source-over compositing so
-    /// overlapping flakes build up smoothly.
-    fn blend_white(&mut self, x: i32, y: i32, alpha: f32) {
-        if x < 0 || y < 0 || x >= self.width || y >= self.height {
-            return;
-        }
-        let a = alpha.clamp(0.0, 1.0);
-        if a <= 0.0 {
-            return;
-        }
-        let idx = (y as usize) * (self.width as usize) + (x as usize);
-        let buf = self.buffer();
-        if idx >= buf.len() {
-            return;
-        }
-        // White premultiplied source: color == alpha channel == a*255.
-        let sa = (a * 255.0) as u32;
-        let dst = buf[idx];
-        // out = src + dst * (1 - src_a)   (premultiplied source-over)
-        let inv = 255 - sa;
-        let blend = |d: u8| -> u8 { (sa + (d as u32) * inv / 255).min(255) as u8 };
-        buf[idx] = Bgra {
-            b: blend(dst.b),
-            g: blend(dst.g),
-            r: blend(dst.r),
-            a: blend(dst.a),
-        };
-    }
-
-    /// Draw a soft white flake: a filled circle with a radial alpha falloff so
-    /// edges are anti-aliased rather than hard.
-    fn draw_flake(&mut self, cx: f32, cy: f32, radius: f32) {
-        let r = radius.max(0.5);
-        let min_x = (cx - r).floor() as i32;
-        let max_x = (cx + r).ceil() as i32;
-        let min_y = (cy - r).floor() as i32;
-        let max_y = (cy + r).ceil() as i32;
-        let r2 = r * r;
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                let dx = x as f32 + 0.5 - cx;
-                let dy = y as f32 + 0.5 - cy;
-                let d2 = dx * dx + dy * dy;
-                if d2 <= r2 {
-                    // Soft falloff: opaque core fading to zero at the rim.
-                    let a = 1.0 - (d2 / r2).sqrt();
-                    self.blend_white(x, y, a * 0.9);
-                }
-            }
-        }
-    }
-
-    /// Draw a settled pile as a near-opaque white span from its surface
-    /// (`top_y`) down to its base (`base_y`), with a slightly soft top edge.
-    fn draw_pile(&mut self, left: f32, right: f32, top_y: f32, base_y: f32) {
-        let x0 = left.floor() as i32;
-        let x1 = right.ceil() as i32;
-        let y0 = top_y.floor() as i32;
-        let y1 = base_y.ceil() as i32;
-        for y in y0..y1 {
-            // Fade the topmost pixel row for a soft crest.
-            let a = if y == y0 { 0.6 } else { 0.85 };
-            for x in x0..x1 {
-                self.blend_white(x, y, a);
             }
         }
     }
@@ -274,21 +218,31 @@ impl Renderer {
     /// Present the buffer to the layered window via [`UpdateLayeredWindow`].
     ///
     /// Positions the window at `(origin_x, origin_y)` in virtual-desktop
-    /// coordinates (the monitor origin). Recreates the surface and retries once
-    /// if the blit fails, which covers transient device/DC loss.
+    /// coordinates (the monitor origin).
+    ///
+    /// On a blit failure (transient device/DC loss) the backing surface is
+    /// rebuilt so the next frame has a valid DIB again, and the original error
+    /// is returned. The rebuilt surface is freshly allocated and NOT presented
+    /// here: blitting it would push one fully transparent frame to the screen.
+    /// The caller's next tick re-runs `begin_frame` + `draw` + `end_frame`,
+    /// which re-rasterizes the current state into the new surface and presents
+    /// it, so the only visible effect of device loss is a single dropped frame
+    /// rather than a blank flash.
     pub fn end_frame(&mut self, origin_x: i32, origin_y: i32) -> Result<()> {
-        if self.present(origin_x, origin_y).is_ok() {
-            return Ok(());
+        if let Err(e) = self.present(origin_x, origin_y) {
+            // Rebuild the surface at the same size for the next frame, but do
+            // not present the empty buffer.
+            let (w, h) = (self.width, self.height);
+            if let Ok((mem_dc, bitmap, old_bitmap, pixels)) = Self::create_surface(w, h) {
+                self.destroy_surface();
+                self.mem_dc = mem_dc;
+                self.bitmap = bitmap;
+                self.old_bitmap = old_bitmap;
+                self.pixels = pixels;
+            }
+            return Err(e);
         }
-        // Recover: rebuild the surface at the same size and try once more.
-        let (w, h) = (self.width, self.height);
-        let (mem_dc, bitmap, old_bitmap, pixels) = Self::create_surface(w, h)?;
-        self.destroy_surface();
-        self.mem_dc = mem_dc;
-        self.bitmap = bitmap;
-        self.old_bitmap = old_bitmap;
-        self.pixels = pixels;
-        self.present(origin_x, origin_y)
+        Ok(())
     }
 
     /// Single `UpdateLayeredWindow` blit of the current buffer.
@@ -330,6 +284,87 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         if !self.pixels.is_null() || !self.mem_dc.is_invalid() {
             self.destroy_surface();
+        }
+    }
+}
+
+/// Blend a single premultiplied white sample into `buf` at `(x, y)` with
+/// coverage `alpha` in `0..=1`, using source-over compositing so overlapping
+/// flakes build up smoothly.
+///
+/// `buf` must be the current frame's pixel slice of exactly `width * height`
+/// entries (laid out row-major, top-down). Bounds are checked against
+/// `width`/`height`; the slice is never re-derived per call.
+#[inline]
+fn blend_white(buf: &mut [Bgra], width: i32, height: i32, x: i32, y: i32, alpha: f32) {
+    if x < 0 || y < 0 || x >= width || y >= height {
+        return;
+    }
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let idx = (y as usize) * (width as usize) + (x as usize);
+    if idx >= buf.len() {
+        return;
+    }
+    // White premultiplied source: color == alpha channel == a*255.
+    let sa = (a * 255.0) as u32;
+    let dst = buf[idx];
+    // out = src + dst * (1 - src_a)   (premultiplied source-over)
+    let inv = 255 - sa;
+    let blend = |d: u8| -> u8 { (sa + (d as u32) * inv / 255).min(255) as u8 };
+    buf[idx] = Bgra {
+        b: blend(dst.b),
+        g: blend(dst.g),
+        r: blend(dst.r),
+        a: blend(dst.a),
+    };
+}
+
+/// Draw a soft white flake into `buf`: a filled circle with a radial alpha
+/// falloff so edges are anti-aliased rather than hard.
+fn draw_flake(buf: &mut [Bgra], width: i32, height: i32, cx: f32, cy: f32, radius: f32) {
+    let r = radius.max(0.5);
+    let min_x = (cx - r).floor() as i32;
+    let max_x = (cx + r).ceil() as i32;
+    let min_y = (cy - r).floor() as i32;
+    let max_y = (cy + r).ceil() as i32;
+    let r2 = r * r;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let d2 = dx * dx + dy * dy;
+            if d2 <= r2 {
+                // Soft falloff: opaque core fading to zero at the rim.
+                let a = 1.0 - (d2 / r2).sqrt();
+                blend_white(buf, width, height, x, y, a * 0.9);
+            }
+        }
+    }
+}
+
+/// Draw a settled pile into `buf` as a near-opaque white span from its surface
+/// (`top_y`) down to its base (`base_y`), with a slightly soft top edge.
+fn draw_pile(
+    buf: &mut [Bgra],
+    width: i32,
+    height: i32,
+    left: f32,
+    right: f32,
+    top_y: f32,
+    base_y: f32,
+) {
+    let x0 = left.floor() as i32;
+    let x1 = right.ceil() as i32;
+    let y0 = top_y.floor() as i32;
+    let y1 = base_y.ceil() as i32;
+    for y in y0..y1 {
+        // Fade the topmost pixel row for a soft crest.
+        let a = if y == y0 { 0.6 } else { 0.85 };
+        for x in x0..x1 {
+            blend_white(buf, width, height, x, y, a);
         }
     }
 }

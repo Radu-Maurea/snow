@@ -167,6 +167,36 @@ pub fn create_overlay(monitor: MonitorInfo) -> Result<HWND> {
     }
 }
 
+/// Resize an existing overlay in place to cover `monitor`, preserving the
+/// accumulated snow. Used on a resolution/DPI change when the monitor topology
+/// is otherwise unchanged, so piles are rescaled rather than dropped.
+///
+/// Repositions the window to the monitor bounds, rescales the [`SnowField`] via
+/// [`SnowField::resize`] (which proportionally preserves piles), resizes the
+/// [`Renderer`]'s backing surface, and updates the stored [`MonitorInfo`].
+/// Returns `false` if the overlay has no attached state.
+pub fn resize_overlay(hwnd: HWND, monitor: MonitorInfo) -> bool {
+    let updated = unsafe {
+        with_state(hwnd, |state| {
+            state.monitor = monitor;
+            state
+                .field
+                .resize(monitor.width() as f32, monitor.height() as f32);
+            if let Some(renderer) = state.renderer.as_mut() {
+                // Keep drawing with the old surface if the new one can't be
+                // allocated; the next successful resize/frame recovers.
+                let _ = renderer.resize(monitor.width(), monitor.height());
+            }
+            state.needs_rescan = false;
+        })
+        .is_some()
+    };
+    if updated {
+        position_to_monitor(hwnd, &monitor);
+    }
+    updated
+}
+
 /// Move/resize `hwnd` to exactly cover `monitor`, topmost and without stealing
 /// activation.
 pub fn position_to_monitor(hwnd: HWND, monitor: &MonitorInfo) {
