@@ -29,7 +29,27 @@ mod windows_scan;
 
 #[cfg(windows)]
 fn main() {
-    // Real entry point is wired up in a later feature.
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+
+    unsafe {
+        // Declare per-monitor-v2 DPI awareness BEFORE creating any window so
+        // monitor bounds and overlay sizes are reported in true physical
+        // pixels and WM_DPICHANGED is delivered on moves between displays.
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        // Initialize COM for the process (harmless for the GDI renderer, and
+        // required if a Direct2D/DirectComposition backend is swapped in).
+        // Ignore RPC_E_CHANGED_MODE / S_FALSE: already-initialized is fine.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+
+    if let Err(e) = app::run() {
+        eprintln!("snow: fatal error: {e}");
+        std::process::exit(1);
+    }
 }
 
 #[cfg(not(windows))]

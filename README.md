@@ -1,0 +1,125 @@
+# snow
+
+An efficient Windows 11 desktop snow overlay written in Rust.
+
+`snow` paints falling snow over your desktop. Flakes drift down from the top of
+every display, settle on the tops of your open windows and on the desktop
+baseline, and scatter out of the way when you move the mouse through them. The
+overlay is transparent, click-through, and always on top, so your apps stay
+fully usable underneath. A system tray icon toggles the snow on and off or quits
+the app.
+
+It is built for low resource use: the process sleeps between frames while
+snowing and goes fully idle (near 0% CPU) when paused.
+
+## Features
+
+- **Snow falls from the top** of each display and drifts with a gentle wind.
+- **Accumulates on window tops and the desktop baseline.** Open window
+  rectangles are treated as surfaces; snow piles up on the top edge of each
+  window and on the bottom of the screen where no window covers the column.
+- **Cursor scatters snow.** Moving the pointer deflects nearby falling flakes
+  and knocks settled piles loose, so you can push the snow around.
+- **System tray toggle and quit.** A notification-area icon offers *Toggle
+  snow* (pause/resume) and *Quit*.
+- **One DPI-aware overlay per monitor.** Every attached display gets its own
+  layered window sized to its exact bounds. The process declares
+  `PER_MONITOR_AWARE_V2` DPI awareness so sizes are in true physical pixels and
+  mixed-DPI setups render correctly.
+
+## Build (Windows)
+
+Prerequisites: a stable Rust toolchain with the default
+`x86_64-pc-windows-msvc` target (the default on Windows; nothing extra to add).
+
+From the crate root:
+
+```
+cargo build --release
+```
+
+The optimized binary is written to:
+
+```
+target\release\snow.exe
+```
+
+## Run
+
+Double-click `snow.exe`, or launch it from a terminal:
+
+```
+target\release\snow.exe
+```
+
+Snow starts immediately on every display. Click the tray icon to open the menu:
+*Toggle snow* pauses or resumes the effect, *Quit* removes the icon and exits.
+The release profile builds with `windows_subsystem = "windows"` so no console
+window appears.
+
+## Efficiency design
+
+Keeping steady-state CPU low was a primary goal, addressed on four fronts:
+
+1. **GDI layered-window per-pixel alpha path.** Each overlay is a
+   `WS_EX_LAYERED | WS_EX_TRANSPARENT` window. The renderer owns one reusable
+   top-down 32-bit BGRA DIB section, clears it, rasterizes the flakes and piles
+   with premultiplied alpha, and presents the whole buffer with a single
+   `UpdateLayeredWindow` call (`ULW_ALPHA` + `AC_SRC_ALPHA`). The desktop
+   compositor blends it over everything else. This was chosen over a heavier
+   Direct3D11 + DXGI + DirectComposition + Direct2D stack as a deliberate
+   tradeoff: for a sparse field of small white flakes it is far less code with
+   no device/adapter lifetime to manage, while still giving genuine per-pixel
+   transparency. The renderer keeps a `begin_frame` / `draw` / `end_frame`
+   shape so a Direct2D backend could drop in behind the same interface later.
+2. **Frame pacing with sleep, not spin.** While snowing, the loop targets 60
+   FPS and blocks in `MsgWaitForMultipleObjects` with a timeout equal to the
+   time remaining until the next frame deadline. The OS parks the thread for
+   that whole interval, so the only work per second is a bounded number of
+   simulate + rasterize passes. There is no busy-wait.
+3. **Full idle when paused.** When the tray toggle turns snow off, nothing
+   animates, so the loop blocks in `GetMessage` with no timeout. The process
+   uses essentially 0% CPU until you interact with the tray again.
+4. **Throttled window rescans.** The top-level window rectangles used for
+   collision are re-enumerated only a few times per second (every ~300 ms), not
+   per frame. Between scans the cached rectangles are reused. Flake memory is
+   bounded too: settled snow is tracked as a per-column pile height (not per
+   flake) and melts slowly, so long-running memory and draw cost stay flat.
+
+## Multi-monitor behavior
+
+At startup `snow` enumerates every display on the virtual desktop and creates
+one overlay window, one simulation, and one renderer per monitor, each sized to
+that monitor's bounds. Window rectangles are enumerated once in virtual-desktop
+coordinates per scan and then mapped and clipped into each monitor's local
+space, so snow piles on the parts of windows that actually sit on that display.
+The cursor position is converted into each monitor's local coordinates so
+scattering works across displays. On `WM_DISPLAYCHANGE` or `WM_DPICHANGED`
+(a resolution, DPI, or topology change) the overlay set is torn down and rebuilt
+from a fresh enumeration.
+
+## Verification status
+
+This project was developed and checked on a **Linux** build host, which cannot
+run or link a Windows binary. Be precise about what that means:
+
+**Verified on the Linux host:**
+
+- `cargo check --target x86_64-pc-windows-gnu` type-checks **all** Windows code
+  (monitor enumeration, window scanning, the layered-window renderer, the
+  overlay windows, the tray, and the app loop) against the real `windows`-crate
+  Win32 API surface. It completes with **0 errors and 0 warnings**.
+- `cargo test` runs the platform-independent logic on the host: the geometry /
+  collision math (`geom`) and the snow physics, accumulation, and cursor-push
+  simulation (`sim`). All 15 unit tests pass.
+
+**Requires a Windows 11 machine (NOT run or observed here):**
+
+- Actual rendering of the snow, true per-pixel transparency, and click-through
+  behavior.
+- The system tray icon, its menu, and the toggle/quit commands at runtime.
+- Multi-monitor and mixed-DPI runtime behavior (overlay placement, per-display
+  scaling, display-change rebuilds).
+
+No runtime, visual, or GPU behavior was executed on this host. Those aspects
+should be validated by building and running `snow.exe` on Windows 11.

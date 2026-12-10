@@ -201,6 +201,21 @@ unsafe fn state_ptr(hwnd: HWND) -> *mut WindowState {
     GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState
 }
 
+/// Borrow the [`WindowState`] attached to `hwnd`, if any.
+///
+/// Returns `None` before `WM_CREATE` has run or after `WM_NCDESTROY` has freed
+/// the state. The app's frame loop uses this to advance and render each
+/// overlay's field.
+///
+/// # Safety
+///
+/// `hwnd` must be a live overlay window created by [`create_overlay`], and the
+/// returned borrow must not outlive the current message-loop turn (no other
+/// code mutates the state concurrently; the app is single-threaded).
+pub unsafe fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut WindowState) -> R) -> Option<R> {
+    state_ptr(hwnd).as_mut().map(f)
+}
+
 /// Shared window procedure for every overlay window.
 ///
 /// * `WM_CREATE` stores the per-window state and creates the [`Renderer`].
