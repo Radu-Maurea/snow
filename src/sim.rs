@@ -52,6 +52,16 @@ const DEFAULT_DISPERSAL_STRENGTH: f32 = 60.0;
 /// flakes. Low so dispersal is a subtle shedding rather than a full clear.
 const DISPERSAL_SHED_FRACTION: f32 = 0.5;
 
+/// Margin, in pixels, above the top of the screen (`y = 0`) past which a flake
+/// is culled. A window-move dispersal flings some snow gently upward; those
+/// flakes keep their negative `vel.y` and would otherwise fly off the top of
+/// the screen and live forever, permanently occupying active-flake slots and
+/// starving [`SnowField::maintain_density`] so snowfall halts. Culling them
+/// once they rise this far above the top frees those slots so falling snow
+/// resumes and continues indefinitely, while leaving the brief upward scatter
+/// visible on screen.
+const TOP_CULL_MARGIN_PX: f32 = 20.0;
+
 /// Tunable parameters controlling how the snow looks and moves.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -168,6 +178,17 @@ pub struct SnowField {
     /// The landing-surface y last seen for each bucket, used to detect when a
     /// bucket's surface changed so its growth timer can be reset.
     last_surface_y: Vec<f32>,
+    /// Whether the field is actively producing snow during the current step
+    /// (`cfg.density > 0` and `dt > 0`). Growth is gated on this: a field that
+    /// is not snowing never grows a pile. A monitor paused on a maximized
+    /// window and the tray-off path are not stepped at all, so this also stays
+    /// stale-safe (growth only runs inside `step`).
+    snowing: bool,
+    /// Per-bucket evidence that a falling (not-yet-settled) flake passed
+    /// through the column this step. Recomputed every step; a bucket may only
+    /// grow when a flake is actually falling in its column, so piles never
+    /// build in columns where no snow is coming down.
+    falling_in_bucket: Vec<bool>,
     /// Elapsed simulation time, feeding the wind oscillation.
     time: f32,
     rng: fastrand::Rng,
@@ -188,6 +209,8 @@ impl SnowField {
             // NaN marks "no surface observed yet"; the first step establishes
             // each bucket's surface and resets its timer.
             last_surface_y: vec![f32::NAN; buckets],
+            snowing: false,
+            falling_in_bucket: vec![false; buckets],
             time: 0.0,
             rng: fastrand::Rng::new(),
         }
@@ -199,6 +222,34 @@ impl SnowField {
         let mut f = Self::new(width, height, cfg);
         f.rng = fastrand::Rng::with_seed(seed);
         f
+    }
+
+    /// Test helper: deterministically mark that falling snow is passing through
+    /// the column at `x` for the current step, so growth gating (Issue C) can
+    /// be exercised without relying on the random spawn landing in a specific
+    /// bucket. Must be followed by `grow_piles` (or `step`) to take effect; a
+    /// real `step` clears this at its start, so tests that need it drive growth
+    /// via `grow_piles` directly after seeding both the flag and `snowing`.
+    #[cfg(test)]
+    fn mark_falling_at(&mut self, x: f32) {
+        let b = self.bucket_of(x);
+        self.falling_in_bucket[b] = true;
+    }
+
+    /// Test helper: advance only the timer-driven growth by `dt`, as if snow
+    /// were actively falling in the given columns. Isolates the growth clock
+    /// from the random flake spawn so the per-surface delay can be asserted
+    /// precisely while still honouring the Issue C active-snowfall gate.
+    #[cfg(test)]
+    fn grow_with_snow_at(&mut self, dt: f32, columns: &[f32]) {
+        self.snowing = true;
+        for b in self.falling_in_bucket.iter_mut() {
+            *b = false;
+        }
+        for &x in columns {
+            self.mark_falling_at(x);
+        }
+        self.grow_piles(dt);
     }
 
     fn bucket_count(width: f32) -> usize {
@@ -265,6 +316,7 @@ impl SnowField {
             // fresh rather than trying to rescale an abstract clock.
             self.growth_elapsed = vec![0.0; new_buckets];
             self.last_surface_y = vec![f32::NAN; new_buckets];
+            self.falling_in_bucket = vec![false; new_buckets];
         }
         self.width = width;
         self.height = height;
@@ -314,19 +366,37 @@ impl SnowField {
     }
 
     /// Pile-surface y at the center of a neighbouring bucket, for the renderer
-    /// to interpolate a continuous crest across seams. `neighbor` is the
-    /// neighbour's index (`None` at a field edge). When the neighbour is off
-    /// the field it falls back to this bucket's own `own_top_y` so edge seams
-    /// stay flat; when the neighbour exists but holds no pile, its bare landing
-    /// surface (its base) is returned so the crest slopes down to meet the
-    /// surface instead of ending in a vertical cliff.
-    fn neighbor_top_y(&self, _bucket: usize, neighbor: Option<usize>, own_top_y: f32) -> f32 {
+    /// to interpolate a continuous crest across seams. `bucket` is this
+    /// bucket's index and `neighbor` is the neighbour's index (`None` at a
+    /// field edge).
+    ///
+    /// Smoothing is only valid between two piles resting on the *same* landing
+    /// surface. Interpolating toward a neighbour on a different surface (a
+    /// window top next to the far-below desktop floor) or toward an empty
+    /// neighbour would drag the crest down across that discontinuity, producing
+    /// the spurious slope/tendril that appears to attach to the window edge and
+    /// extend past it. So the rule is:
+    ///
+    /// - neighbour off the field => return `own_top_y` (flat edge seam);
+    /// - neighbour on a *different* bare landing surface than this bucket =>
+    ///   return `own_top_y` (break smoothing exactly at the discontinuity so
+    ///   the crest stays a clean flat strip and never slopes into or past the
+    ///   adjacent column);
+    /// - neighbour with no pile (height <= 0) => return `own_top_y` (nothing to
+    ///   smooth toward);
+    /// - neighbour on the *same* surface *with* a pile => return its actual
+    ///   pile-surface y so same-surface piles still join smoothly.
+    fn neighbor_top_y(&self, bucket: usize, neighbor: Option<usize>, own_top_y: f32) -> f32 {
         match neighbor {
             Some(n) if n < self.piles.len() => {
-                let cx = self.bucket_center_x(n);
-                let base =
-                    geom::landing_surface(cx, f32::NEG_INFINITY, &self.obstacles, self.floor_y());
-                base - self.piles[n]
+                let own_surface = self.surface_of_bucket(bucket);
+                let neighbor_surface = self.surface_of_bucket(n);
+                // Break smoothing at a surface discontinuity or where the
+                // neighbour holds no pile: keep the crest flat here.
+                if neighbor_surface != own_surface || self.piles[n] <= 0.0 {
+                    return own_top_y;
+                }
+                neighbor_surface - self.piles[n]
             }
             _ => own_top_y,
         }
@@ -378,6 +448,14 @@ impl SnowField {
             }
             self.growth_elapsed[b] += dt;
 
+            // Gate growth on active snowfall: the field must be snowing AND a
+            // flake must actually be falling through this column this step.
+            // This keeps piles from building when it is not snowing or in
+            // columns where no snow is coming down, on top of the existing
+            // per-surface delay (snow must have had time to reach the surface).
+            if !self.snowing || !self.falling_in_bucket[b] {
+                continue;
+            }
             if self.growth_elapsed[b] < self.growth_delay_for(surface) {
                 continue;
             }
@@ -393,15 +471,33 @@ impl SnowField {
             return;
         }
         self.time += dt;
+        // The field is actively producing snow this step only when there is a
+        // positive density target to maintain. Growth is gated on this.
+        self.snowing = self.cfg.density > 0;
         self.maintain_density();
 
         let floor = self.floor_y();
         let wind = self.cfg.wind;
         let time = self.time;
 
+        // Reset the per-bucket falling-snow evidence for this step; it is
+        // repopulated as flakes move through their columns below.
+        for b in self.falling_in_bucket.iter_mut() {
+            *b = false;
+        }
+
         // Move flakes and retire any that reach their column's pile surface.
         // Point 2: a landed flake is simply removed (it is the moving illusion);
         // it no longer increments the pile. Piles grow on the timer below.
+        //
+        // Borrow note: the closure needs `&mut self.falling_in_bucket` while
+        // `retain_mut` holds `&mut self.flakes`, so take local references to the
+        // fields it touches up front to avoid borrowing all of `self`.
+        let width = self.width;
+        let obstacles = &self.obstacles;
+        let piles = &self.piles;
+        let bucket_len = piles.len();
+        let falling_in_bucket = &mut self.falling_in_bucket;
         self.flakes.retain_mut(|f| {
             // Sinusoidal horizontal drift (wind) plus steady fall.
             f.vel.x = wind * (time * 0.8 + f.drift_phase).sin();
@@ -411,9 +507,24 @@ impl SnowField {
             // Keep flakes within the horizontal bounds by wrapping softly.
             if f.pos.x < 0.0 {
                 f.pos.x = 0.0;
-            } else if f.pos.x > self.width {
-                f.pos.x = self.width;
+            } else if f.pos.x > width {
+                f.pos.x = width;
             }
+
+            // Cull flakes that have risen above the top of the screen (Issue B):
+            // a window-move dispersal flings some snow gently upward, and those
+            // flakes keep their negative `vel.y` forever. Without this they fly
+            // off the top, never settle, and permanently occupy active slots so
+            // `maintain_density` stops spawning falling snow. Retiring them once
+            // off-screen-top frees those slots so snowfall resumes.
+            if f.pos.y + f.radius < -TOP_CULL_MARGIN_PX {
+                return false;
+            }
+
+            let b = {
+                let i = (f.pos.x / BUCKET_PX).floor() as isize;
+                i.clamp(0, bucket_len as isize - 1) as usize
+            };
 
             let surface = {
                 // Point 1 (no fall-through): the settle surface must be the
@@ -423,20 +534,22 @@ impl SnowField {
                 // `flake_y`) means a flake that steps slightly past a window top
                 // in one frame still settles on that top instead of slipping
                 // into the window body and falling through to the floor.
-                let base =
-                    geom::landing_surface(f.pos.x, f32::NEG_INFINITY, &self.obstacles, floor);
-                let b = {
-                    let i = (f.pos.x / BUCKET_PX).floor() as isize;
-                    i.clamp(0, self.piles.len() as isize - 1) as usize
-                };
-                base - self.piles[b]
+                let base = geom::landing_surface(f.pos.x, f32::NEG_INFINITY, obstacles, floor);
+                base - piles[b]
             };
 
+            let keep = f.pos.y + f.radius < surface;
+            if keep {
+                // Record that a flake is actively falling through this column
+                // this step (above its pile surface). Only such columns are
+                // allowed to grow, so piles never build where no snow falls.
+                falling_in_bucket[b] = true;
+            }
             // Retire flakes that have reached the surface.
-            f.pos.y + f.radius < surface
+            keep
         });
 
-        // Timer-driven dusting growth, decoupled from individual collisions.
+        // Timer-driven dusting growth, gated on active snowfall (Issue C).
         self.grow_piles(dt);
 
         // Slow melt so piles never stay pinned at the cap forever.
@@ -649,9 +762,18 @@ mod tests {
             field.step(0.05);
         }
         assert_eq!(field.active_count(), 0, "flake should have settled");
-        // Growth is now timer-driven rather than per-flake, but over the ~10s
-        // simulated here (> the ~4.3s delay for a surface at y=300) the covered
-        // column's dusting has begun to build.
+        // Growth is now gated on active snowfall (Issue C): with density = 0 the
+        // field is not snowing, so `step` alone no longer grows the pile. Drive
+        // the growth clock as if snow were falling in this column to confirm the
+        // covered column accumulates once its per-surface delay elapses.
+        assert_eq!(
+            field.pile_height_at(400.0),
+            0.0,
+            "no growth while not snowing (density = 0)"
+        );
+        for _ in 0..200 {
+            field.grow_with_snow_at(0.05, &[400.0]);
+        }
         assert!(field.pile_height_at(400.0) > 0.0);
         // The settling surface and the pile's base are the same quantity: the
         // window top (y = 300), never the floor (600) and never inside the body.
@@ -674,16 +796,26 @@ mod tests {
             drift_phase: 0.0,
             settled: false,
         });
-        // Keep the clock running past the floor surface's growth delay
-        // (~7.7s at y=600); 400 * 0.05 = 20s is well beyond it.
+        // Keep the clock running; 400 * 0.05 = 20s well past the floor's
+        // ~7.7s delay at y=600.
         for _ in 0..400 {
             field.step(0.05);
         }
         assert_eq!(field.active_count(), 0, "flake should have settled");
         let base = geom::landing_surface(400.0, f32::NEG_INFINITY, &field.obstacles, 600.0);
         assert_eq!(base, 600.0, "gap column must land on the floor y");
-        // Timer-driven growth: over the ~20s simulated here (> the ~7.7s delay
-        // for a floor surface at y=600) the gap column's dusting has started.
+        // Growth is gated on active snowfall (Issue C): density = 0 means the
+        // field is not snowing, so the gap column does not grow on its own.
+        // Drive growth as if snow were falling here to confirm the floor column
+        // accumulates once its per-surface delay elapses.
+        assert_eq!(
+            field.pile_height_at(400.0),
+            0.0,
+            "no growth while not snowing (density = 0)"
+        );
+        for _ in 0..400 {
+            field.grow_with_snow_at(0.05, &[400.0]);
+        }
         assert!(field.pile_height_at(400.0) > 0.0);
     }
 
@@ -883,20 +1015,26 @@ mod tests {
         let mut field = SnowField::new_seeded(400.0, 500.0, c, 31);
         field.set_obstacles(vec![Rect::new(0, 100, 100, 500)]);
 
+        // Growth is gated on active snowfall (Issue C), so drive the growth
+        // clock with `grow_with_snow_at` (density = 0 keeps the random spawn out
+        // of the picture) feeding falling snow into both target columns. This
+        // isolates the per-surface delay timing while honouring the new gate.
+        let columns = [50.0, 350.0];
+
         // Just before the high surface's 2.0s delay: still nothing.
-        field.step(1.9);
+        field.grow_with_snow_at(1.9, &columns);
         assert_eq!(field.pile_height_at(50.0), 0.0, "high surface not started yet");
         assert_eq!(field.pile_height_at(350.0), 0.0, "floor not started yet");
 
         // Cross the high-surface delay but stay under the floor delay.
-        field.step(0.5); // elapsed = 2.4s
+        field.grow_with_snow_at(0.5, &columns); // elapsed = 2.4s
         let high = field.pile_height_at(50.0);
         let floor = field.pile_height_at(350.0);
         assert!(high > 0.0, "high (nearer) surface should have begun growing");
         assert_eq!(floor, 0.0, "farther floor surface should start later");
 
         // Cross the floor delay too; now both grow, high still ahead.
-        field.step(4.0); // elapsed = 6.4s
+        field.grow_with_snow_at(4.0, &columns); // elapsed = 6.4s
         let high2 = field.pile_height_at(50.0);
         let floor2 = field.pile_height_at(350.0);
         assert!(floor2 > 0.0, "floor surface should have begun growing");
@@ -918,8 +1056,11 @@ mod tests {
         c.growth_rate = 100.0; // fast so it would blow past the cap if unclamped.
         let mut field = SnowField::new_seeded(200.0, 100.0, c, 41);
         field.set_obstacles(vec![]);
+        // Growth is gated on active snowfall (Issue C): drive the growth clock
+        // as if snow were falling in this column (density = 0 keeps the random
+        // spawn out of it) so the cap behaviour is tested in isolation.
         for _ in 0..200 {
-            field.step(0.1);
+            field.grow_with_snow_at(0.1, &[100.0]);
         }
         let h = field.pile_height_at(100.0);
         assert!(
@@ -939,16 +1080,19 @@ mod tests {
         c.base_growth_delay = 1.0;
         c.growth_rate = 1.0;
         let mut field = SnowField::new_seeded(200.0, 500.0, c, 51);
-        // Start with a high surface (window top y=100): delay = 2.0s.
+        // Start with a high surface (window top y=100): delay = 2.0s. Growth is
+        // gated on active snowfall (Issue C), so feed falling snow into the
+        // column via `grow_with_snow_at` (density = 0 keeps the random spawn
+        // out) to isolate the surface-change timer reset.
         field.set_obstacles(vec![Rect::new(0, 100, 200, 500)]);
-        field.step(3.0);
+        field.grow_with_snow_at(3.0, &[100.0]);
         assert!(field.pile_height_at(100.0) > 0.0, "grew on the high surface");
 
         // Window disappears: surface drops to the floor (y=500, delay 6.0s) and
         // the timer resets, so a short step right after must not grow further.
         field.set_obstacles(vec![]);
         let before = field.pile_height_at(100.0);
-        field.step(0.5);
+        field.grow_with_snow_at(0.5, &[100.0]);
         assert_eq!(
             field.pile_height_at(100.0),
             before,
@@ -1033,5 +1177,252 @@ mod tests {
         // Pile rests on the floor (300) and its top is above the base.
         assert_eq!(base_y, 300.0);
         assert!(top_y < base_y);
+    }
+
+    // --- Issue A: no cross-surface crest slope ---------------------------
+
+    #[test]
+    fn crest_does_not_slope_toward_a_different_surface_neighbour() {
+        // A pile sitting on a window top must not slope its crest down toward an
+        // adjacent empty desktop column (a different, far-below landing
+        // surface). neighbor_top_y must return the pile's own top_y there, so
+        // the rendered crest stays a flat strip and never extends past the edge.
+        let mut c = cfg();
+        c.density = 0;
+        c.melt_rate = 0.0;
+        let mut field = SnowField::new_seeded(400.0, 600.0, c, 71);
+        // Window top at y = 200 covers x in [0, 200); x >= 200 is bare floor.
+        field.set_obstacles(vec![Rect::new(0, 200, 200, 600)]);
+        // Build a pile only on the covered side, in the last covered bucket.
+        // Bucket width is 8px, so x = 196 is in the bucket just left of the
+        // x = 200 window edge; x = 204 is the first floor bucket (empty).
+        let edge_x = 196.0;
+        for _ in 0..10 {
+            field.accumulate(edge_x, 3.0);
+        }
+        let edge_bucket = field.bucket_of(edge_x);
+        let own_top = field.pile_surface_y(edge_x);
+
+        // Right neighbour is the empty floor column (different surface): the
+        // crest context must clamp to the pile's own top_y, not slope down to
+        // the floor far below.
+        let right = field.neighbor_top_y(edge_bucket, Some(edge_bucket + 1), own_top);
+        assert_eq!(
+            right, own_top,
+            "crest must stay flat at a surface discontinuity, not slope to the floor"
+        );
+
+        // Sanity: the empty floor neighbour's bare surface is far below the
+        // window-top pile's surface, which is exactly the slope we refuse.
+        let floor_surface = field.surface_of_bucket(edge_bucket + 1);
+        assert!(
+            floor_surface > own_top + 100.0,
+            "floor neighbour really is a different, far-below surface"
+        );
+    }
+
+    #[test]
+    fn crest_interpolates_between_same_surface_piled_neighbours() {
+        // Two neighbouring buckets on the SAME surface, both with piles, DO
+        // share interpolated crest context so same-surface piles smooth
+        // together (the behaviour we must keep).
+        let mut c = cfg();
+        c.density = 0;
+        c.melt_rate = 0.0;
+        let mut field = SnowField::new_seeded(400.0, 600.0, c, 72);
+        field.set_obstacles(vec![]); // all floor: one continuous surface.
+        // Different heights in two adjacent buckets (x = 100 and x = 108).
+        for _ in 0..10 {
+            field.accumulate(100.0, 3.0);
+        }
+        for _ in 0..4 {
+            field.accumulate(108.0, 3.0);
+        }
+        let b = field.bucket_of(100.0);
+        let nb = field.bucket_of(108.0);
+        assert_eq!(nb, b + 1, "x=108 should be the next bucket over");
+        let own_top = field.pile_surface_y(100.0);
+        let neighbour_top = field.pile_surface_y(108.0);
+        let right = field.neighbor_top_y(b, Some(nb), own_top);
+        // On the same surface with a pile, we return the neighbour's actual
+        // pile-surface y (not the flat own_top), so the crest can interpolate.
+        assert_eq!(right, neighbour_top);
+        assert_ne!(right, own_top, "same-surface piled neighbours should smooth");
+    }
+
+    #[test]
+    fn empty_same_surface_neighbour_keeps_crest_flat() {
+        // Even on the same surface, a neighbour with no pile gives nothing to
+        // smooth toward, so the crest stays flat (returns own_top_y) rather than
+        // sloping down to the bare surface.
+        let mut c = cfg();
+        c.density = 0;
+        c.melt_rate = 0.0;
+        let mut field = SnowField::new_seeded(400.0, 600.0, c, 73);
+        field.set_obstacles(vec![]);
+        for _ in 0..10 {
+            field.accumulate(100.0, 3.0);
+        }
+        let b = field.bucket_of(100.0);
+        let own_top = field.pile_surface_y(100.0);
+        // Right neighbour (x=108) has no pile.
+        assert_eq!(field.pile_height_at(108.0), 0.0);
+        let right = field.neighbor_top_y(b, Some(b + 1), own_top);
+        assert_eq!(right, own_top, "empty neighbour => flat crest, no down-slope");
+    }
+
+    // --- Issue B: snowfall resumes after a window-move dispersal ---------
+
+    #[test]
+    fn snowfall_resumes_after_dispersal() {
+        // After disperse_region flings snow (some upward), the active-flake
+        // population must recover to ~density and real falling/settling must
+        // continue indefinitely; dispersed upward flakes must be culled once
+        // off the top of the screen rather than accumulating without bound.
+        let mut c = cfg();
+        c.density = 80;
+        c.melt_rate = 0.0;
+        c.wind = 0.0;
+        let mut field = SnowField::new_seeded(1000.0, 400.0, c, 81);
+        field.set_obstacles(vec![]);
+
+        // Build some piles across a region, then let density settle in.
+        for _ in 0..20 {
+            field.accumulate(180.0, 3.0);
+            field.accumulate(220.0, 3.0);
+            field.accumulate(260.0, 3.0);
+        }
+        for _ in 0..20 {
+            field.step(0.05);
+        }
+
+        // A window occupying x in [100, 300) moves, dispersing those piles with
+        // the gentle upward puff that previously jammed snowfall forever.
+        field.disperse_region(Rect::new(100, 0, 300, 400), field.cfg.dispersal_strength);
+
+        // Now run a good while and track that falling snow keeps settling and
+        // the population stays healthy (does not drain toward zero).
+        let mut min_after = usize::MAX;
+        let mut max_after = 0usize;
+        let mut settled_total = 0usize;
+        let mut prev = field.active_count();
+        for _ in 0..200 {
+            field.step(0.05);
+            let n = field.active_count();
+            if prev > n {
+                settled_total += prev - n;
+            }
+            min_after = min_after.min(n);
+            max_after = max_after.max(n);
+            prev = n;
+        }
+
+        // (a) Population recovered to near the density target (snowfall resumed,
+        // not halted). If the upward flakes were never culled, dead flakes would
+        // pin active_count at density and block spawning of falling snow, and
+        // settling would stop; instead both continue.
+        assert!(
+            min_after >= 70,
+            "snowfall should resume and stay near density: min={min_after}"
+        );
+        // (b) Real falling/settling kept happening after the dispersal.
+        assert!(
+            settled_total > 0,
+            "falling snow should keep settling after dispersal"
+        );
+        // Dispersed upward flakes do not accumulate unbounded above the screen:
+        // the population never balloons far past the density target.
+        assert!(
+            max_after <= c.density + 10,
+            "dispersed flakes must be culled, not accumulate: max={max_after}"
+        );
+        // None of the surviving flakes are stuck far above the top of the
+        // screen (they were culled past the margin).
+        assert!(
+            field
+                .flakes
+                .iter()
+                .all(|f| f.pos.y + f.radius >= -TOP_CULL_MARGIN_PX),
+            "no flake should survive above the top-cull margin"
+        );
+    }
+
+    // --- Issue C: growth gated on active snowfall ------------------------
+
+    #[test]
+    fn pile_does_not_grow_when_no_snow_falls_in_the_column() {
+        // density = 0 means nothing falls, so even after the per-surface delay
+        // has elapsed the pile must not grow (Issue C gate).
+        let mut c = cfg();
+        c.density = 0; // no falling snow anywhere.
+        c.melt_rate = 0.0;
+        c.fall_speed = 100.0;
+        c.base_growth_delay = 0.0;
+        c.growth_rate = 10.0;
+        let mut field = SnowField::new_seeded(200.0, 100.0, c, 91);
+        field.set_obstacles(vec![]);
+        // Step long past any delay; with no snowfall there is no growth.
+        for _ in 0..200 {
+            field.step(0.1);
+        }
+        assert_eq!(
+            field.pile_height_at(100.0),
+            0.0,
+            "pile must not grow when no snow is falling in the column"
+        );
+    }
+
+    #[test]
+    fn pile_does_not_grow_when_field_is_not_snowing() {
+        // Directly exercise the gate: even with a falling-flake flag set for the
+        // column and the delay elapsed, a field whose `snowing` flag is false
+        // must not grow.
+        let mut c = cfg();
+        c.density = 0;
+        c.melt_rate = 0.0;
+        c.base_growth_delay = 0.0;
+        c.growth_rate = 10.0;
+        let mut field = SnowField::new_seeded(200.0, 100.0, c, 92);
+        field.set_obstacles(vec![]);
+        // snowing stays false (never set by a density>0 step); mark falling
+        // evidence anyway and drive growth directly.
+        field.snowing = false;
+        field.mark_falling_at(100.0);
+        for _ in 0..50 {
+            field.grow_piles(0.1);
+            // grow_piles does not clear the evidence; re-mark to be explicit.
+            field.mark_falling_at(100.0);
+        }
+        assert_eq!(
+            field.pile_height_at(100.0),
+            0.0,
+            "pile must not grow while the field is not snowing"
+        );
+    }
+
+    #[test]
+    fn pile_grows_when_snow_falls_and_delay_elapsed() {
+        // The positive case: when the field is snowing, a flake is falling in
+        // the column, and the per-surface delay has elapsed, the pile grows.
+        let mut c = cfg();
+        c.density = 10; // actively snowing.
+        c.melt_rate = 0.0;
+        c.wind = 0.0;
+        c.fall_speed = 100.0;
+        c.base_growth_delay = 0.0;
+        c.growth_rate = 5.0;
+        let mut field = SnowField::new_seeded(80.0, 120.0, c, 93);
+        field.set_obstacles(vec![]);
+        // Narrow field (80px => 10 buckets) with density 10 so flakes blanket
+        // every column; over many steps the floor's short delay elapses and
+        // piles build. Assert the field accumulated somewhere.
+        for _ in 0..400 {
+            field.step(0.05);
+        }
+        let total: f32 = field.piles.iter().sum();
+        assert!(
+            total > 0.0,
+            "piles should grow while snow is actively falling, got total {total}"
+        );
     }
 }
