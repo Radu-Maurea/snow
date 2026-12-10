@@ -65,6 +65,13 @@ const CURSOR_RADIUS: f32 = 70.0;
 /// Outward push strength applied to scattered snow (pixels/second at center).
 const CURSOR_STRENGTH: f32 = 220.0;
 
+/// Minimum shift (Manhattan distance of a window's top-left corner, in
+/// virtual-desktop pixels) between two rescans for the move to count as a drag
+/// worth dispersing snow over. Comfortably above sub-pixel jitter and the
+/// one-or-two-pixel nudges a window can report while idle, so the gentle
+/// dispersal only fires on a real move.
+const MOVE_DISPERSE_THRESHOLD: i32 = 8;
+
 /// A private message the overlay windows have no reason to send; posted to the
 /// tray owner only as a wake-up. (Reserved for future use.)
 #[allow(dead_code)]
@@ -143,7 +150,10 @@ fn run_loop(overlays: &mut Vec<HWND>) {
     let mut next_frame = Instant::now();
     let mut last_scan = Instant::now() - RESCAN_INTERVAL; // force a scan on frame 1.
     // Cached obstacle rects in virtual-desktop pixels, reused between scans.
-    let mut cached_rects = Vec::new();
+    let mut cached_rects: Vec<crate::geom::Rect> = Vec::new();
+    // Rects whose window moved on the most recent rescan (virtual-desktop
+    // pixels). Consumed once by the next frame's dispersal pass, then cleared.
+    let mut moved_rects: Vec<crate::geom::Rect> = Vec::new();
 
     loop {
         if control(|c| c.quit) {
@@ -189,6 +199,7 @@ fn run_loop(overlays: &mut Vec<HWND>) {
             rebuild_overlays(overlays);
             last_scan = Instant::now() - RESCAN_INTERVAL;
             cached_rects.clear();
+            moved_rects.clear();
         }
 
         // Re-running check: the tray may have paused us while pumping.
@@ -201,41 +212,85 @@ fn run_loop(overlays: &mut Vec<HWND>) {
         last_frame = frame_now;
 
         // Throttled obstacle rescan (a few times per second), reusing the cache
-        // in between.
+        // in between. On each scan, compare the fresh rects against the
+        // previous scan's cache to spot windows that were dragged, so the next
+        // frame can lightly disperse the snow resting on them (point 5).
         if frame_now - last_scan >= RESCAN_INTERVAL {
-            cached_rects = windows_scan::enumerate_window_rects(overlays);
+            let fresh = windows_scan::enumerate_window_rects(overlays);
+            moved_rects =
+                crate::geom::moved_rects(&cached_rects, &fresh, MOVE_DISPERSE_THRESHOLD);
+            cached_rects = fresh;
             last_scan = frame_now;
         }
 
         // Current cursor position in virtual-desktop pixels.
         let cursor = current_cursor();
 
-        // Advance + render each monitor's field.
+        // Advance + render each monitor's field. A monitor whose foreground
+        // window is maximized is paused individually (point 4): its field is
+        // not stepped and its overlay presents nothing, while other monitors
+        // keep animating.
         for &hwnd in overlays.iter() {
             unsafe {
                 overlay::with_state(hwnd, |state| {
-                    advance_and_render(state, &cached_rects, cursor, dt);
+                    let paused = windows_scan::monitor_has_maximized_window(&state.monitor);
+                    advance_and_render(state, &cached_rects, &moved_rects, cursor, dt, paused);
                 });
             }
         }
+
+        // The move-dispersal impulse is one-shot per scan; clear it so it is
+        // applied exactly once and not re-sprayed every frame until the next
+        // rescan.
+        moved_rects.clear();
 
         next_frame = frame_now + FRAME_BUDGET;
     }
 }
 
 /// Simulate one step for a single overlay and present it.
+///
+/// `cached_rects` and `moved_rects` are both in virtual-desktop pixels and are
+/// mapped into this monitor's local space here. `moved_rects` lists the windows
+/// that shifted on the most recent rescan; each is dispersed once with a gentle
+/// strength so settled snow drifts loose when a window is dragged (point 5).
+///
+/// When `paused` is true the monitor's foreground window is maximized over it
+/// (point 4): the field is neither stepped nor dispersed and the overlay
+/// presents nothing, so that one display goes idle while the others keep
+/// snowing. The monitor resumes on the first frame `paused` is false again.
 fn advance_and_render(
     state: &mut overlay::WindowState,
     cached_rects: &[crate::geom::Rect],
+    moved_rects: &[crate::geom::Rect],
     cursor: Option<POINT>,
     dt: f32,
+    paused: bool,
 ) {
+    // Per-monitor pause: a maximized window covers this display, so skip all
+    // simulation and presentation work for it. Returning early (rather than
+    // presenting a blank frame) leaves the last composited image in place while
+    // costing nothing, and the loop re-queries the maximized state next frame
+    // so resume latency is a single frame.
+    if paused {
+        return;
+    }
+
     let monitor = state.monitor;
 
     // Map the cached virtual-desktop rects into this monitor's local space and
     // feed them as obstacles (snow piles on window tops).
     let local = windows_scan::rects_for_monitor(cached_rects, &monitor);
     state.field.set_obstacles(local);
+
+    // Lightly disperse snow around any window that moved since the last scan,
+    // mapping each moved rect into this monitor's local space first.
+    if !moved_rects.is_empty() {
+        let strength = state.field.dispersal_strength();
+        for region in windows_scan::rects_for_monitor(moved_rects, &monitor) {
+            state.field.disperse_region(region, strength);
+        }
+    }
 
     // Convert the cursor into monitor-local coords and scatter nearby snow.
     if let Some(pt) = cursor {

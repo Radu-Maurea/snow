@@ -27,8 +27,10 @@ use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
+use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowLongPtrW, GetWindowRect, IsIconic, IsWindowVisible, GWL_EXSTYLE,
+    EnumWindows, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
     WS_EX_TOOLWINDOW,
 };
 
@@ -182,4 +184,60 @@ pub fn rects_for_monitor(rects: &[Rect], monitor: &MonitorInfo) -> Vec<Rect> {
         }
     }
     out
+}
+
+/// Report whether `monitor` currently has a **maximized** foreground window
+/// covering it, which is the app's cue to pause snow on that one monitor.
+///
+/// The check is deliberately scoped to a single monitor and kept to a couple of
+/// cheap Win32 queries so it can run per frame:
+///
+/// 1. [`GetForegroundWindow`] gives the active top window. If there is none the
+///    monitor is not covered.
+/// 2. [`MonitorFromWindow`] with [`MONITOR_DEFAULTTONEAREST`] resolves which
+///    display that window sits on; it must equal `monitor.handle`, otherwise
+///    the foreground window belongs to a different monitor and this one keeps
+///    snowing.
+/// 3. The window counts as maximized when either [`IsZoomed`] is true or
+///    [`GetWindowPlacement`] reports `showCmd == SW_SHOWMAXIMIZED`. Checking
+///    both is robust across windows that report one but not the other.
+///
+/// Because the decision rides on the current foreground window, un-maximizing
+/// or focusing a non-maximized window flips the result on the very next frame,
+/// so a paused monitor resumes promptly without any extra bookkeeping.
+///
+/// # Safety
+///
+/// All `unsafe` Win32 calls are localized here behind this safe wrapper. The
+/// handles are obtained from Win32 itself within the call, so no invalid handle
+/// is ever dereferenced.
+pub fn monitor_has_maximized_window(monitor: &MonitorInfo) -> bool {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return false;
+        }
+
+        // The foreground window must be on *this* monitor.
+        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if hmon != monitor.handle {
+            return false;
+        }
+
+        // Maximized if the OS zoom flag is set...
+        if IsZoomed(hwnd).as_bool() {
+            return true;
+        }
+
+        // ...or the placement explicitly reports a maximized show command.
+        let mut placement = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        if GetWindowPlacement(hwnd, &mut placement).is_ok() {
+            return placement.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+        }
+
+        false
+    }
 }

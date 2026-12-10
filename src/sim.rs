@@ -221,6 +221,13 @@ impl SnowField {
         self.height
     }
 
+    /// The configured gentle dispersal strength ([`Config::dispersal_strength`]).
+    /// Exposed so the app can pass it straight to [`disperse_region`](Self::disperse_region)
+    /// without owning a copy of the field's [`Config`].
+    pub fn dispersal_strength(&self) -> f32 {
+        self.cfg.dispersal_strength
+    }
+
     /// Current number of active (falling) flakes.
     pub fn active_count(&self) -> usize {
         self.flakes.len()

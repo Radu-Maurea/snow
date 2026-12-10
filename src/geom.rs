@@ -144,6 +144,60 @@ pub fn landing_surface(column_x: f32, flake_y: f32, obstacles: &[Rect], floor_y:
     }
 }
 
+/// The Manhattan distance between the top-left corners of two rectangles.
+///
+/// Used by the window-move detection to measure how far a window shifted
+/// between two obstacle scans without caring about size changes.
+pub fn corner_shift(a: &Rect, b: &Rect) -> i32 {
+    (a.left - b.left).abs() + (a.top - b.top).abs()
+}
+
+/// Detect windows that moved between two obstacle scans, returning the *new*
+/// rectangles of windows whose position shifted by more than `threshold`
+/// pixels (Manhattan distance of the top-left corner).
+///
+/// The obstacle scan does not carry a stable window identity, so moved windows
+/// are matched by a cheap position-delta heuristic: each new rectangle is
+/// paired with the nearest old rectangle of a compatible size (same width and
+/// height within `threshold`), and reported only when that nearest match is
+/// farther than `threshold` away. This keeps the trigger subtle: a rectangle
+/// that stayed put finds an exact old match at distance zero and is skipped, a
+/// freshly opened window (no size-compatible predecessor) is skipped, and only
+/// a genuine move past the threshold is reported. It never fires on sub
+/// threshold jitter and does not depend on scan ordering.
+///
+/// Allocation is a single output `Vec`; the matching is `O(new * old)`, which
+/// is negligible for the handful of top-level windows a desktop has.
+pub fn moved_rects(old: &[Rect], new: &[Rect], threshold: i32) -> Vec<Rect> {
+    let threshold = threshold.max(0);
+    let mut moved = Vec::new();
+    for n in new {
+        // Find the closest old rect whose size matches (so we compare the same
+        // window, not an unrelated one that happens to sit nearby).
+        let mut best: Option<i32> = None;
+        for o in old {
+            let size_close = (n.width() - o.width()).abs() <= threshold
+                && (n.height() - o.height()).abs() <= threshold;
+            if !size_close {
+                continue;
+            }
+            let d = corner_shift(n, o);
+            best = Some(match best {
+                Some(cur) => cur.min(d),
+                None => d,
+            });
+        }
+        // Report a move only when the best size-compatible match shifted past
+        // the threshold. No compatible predecessor => treat as new, not moved.
+        if let Some(d) = best {
+            if d > threshold {
+                moved.push(*n);
+            }
+        }
+    }
+    moved
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -215,5 +269,61 @@ mod tests {
         let obstacles = [Rect::new(0, 200, 100, 300)];
         assert_eq!(top_edge_overlap(&obstacles, 250.0, 0.0), None);
         assert_eq!(top_edge_overlap(&obstacles, 50.0, 0.0), Some(200));
+    }
+
+    #[test]
+    fn corner_shift_is_manhattan_of_top_left() {
+        let a = Rect::new(10, 20, 110, 120);
+        let b = Rect::new(13, 24, 200, 200);
+        assert_eq!(corner_shift(&a, &b), 3 + 4);
+        assert_eq!(corner_shift(&a, &a), 0);
+    }
+
+    #[test]
+    fn moved_rects_ignores_stationary_windows() {
+        let old = [Rect::new(0, 0, 100, 100), Rect::new(300, 300, 400, 400)];
+        // Same set, unchanged.
+        let moved = moved_rects(&old, &old, 8);
+        assert!(moved.is_empty());
+    }
+
+    #[test]
+    fn moved_rects_ignores_subthreshold_jitter() {
+        let old = [Rect::new(0, 0, 100, 100)];
+        // Shifted by 2+2 = 4 Manhattan, under the threshold of 8.
+        let new = [Rect::new(2, 2, 102, 102)];
+        assert!(moved_rects(&old, &new, 8).is_empty());
+    }
+
+    #[test]
+    fn moved_rects_reports_window_moved_past_threshold() {
+        let old = [Rect::new(0, 0, 100, 100)];
+        // Same size, shifted 50 right: clearly a move.
+        let new = [Rect::new(50, 0, 150, 100)];
+        let moved = moved_rects(&old, &new, 8);
+        assert_eq!(moved, vec![Rect::new(50, 0, 150, 100)]);
+    }
+
+    #[test]
+    fn moved_rects_treats_new_window_as_not_moved() {
+        let old = [Rect::new(0, 0, 100, 100)];
+        // A freshly opened window of a different size has no size-compatible
+        // predecessor, so it is not reported as a move.
+        let new = [Rect::new(0, 0, 100, 100), Rect::new(500, 500, 900, 700)];
+        let moved = moved_rects(&old, &new, 8);
+        assert!(moved.is_empty());
+    }
+
+    #[test]
+    fn moved_rects_matches_nearest_of_several() {
+        // Two same-size windows; one moves a little (still under threshold via
+        // its own old position), the other jumps far.
+        let old = [Rect::new(0, 0, 100, 100), Rect::new(1000, 0, 1100, 100)];
+        let new = [
+            Rect::new(3, 0, 103, 100),    // moved 3 -> under threshold
+            Rect::new(1200, 0, 1300, 100), // moved 200 -> reported
+        ];
+        let moved = moved_rects(&old, &new, 8);
+        assert_eq!(moved, vec![Rect::new(1200, 0, 1300, 100)]);
     }
 }
