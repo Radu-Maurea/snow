@@ -208,8 +208,20 @@ impl Renderer {
                     right,
                     top_y,
                     base_y,
+                    left_top_y,
+                    right_top_y,
                 } => {
-                    draw_pile(buf, width, height, left, right, top_y, base_y);
+                    draw_pile(
+                        buf,
+                        width,
+                        height,
+                        left,
+                        right,
+                        top_y,
+                        base_y,
+                        left_top_y,
+                        right_top_y,
+                    );
                 }
             }
         }
@@ -345,8 +357,38 @@ fn draw_flake(buf: &mut [Bgra], width: i32, height: i32, cx: f32, cy: f32, radiu
     }
 }
 
-/// Draw a settled pile into `buf` as a near-opaque white span from its surface
-/// (`top_y`) down to its base (`base_y`), with a slightly soft top edge.
+/// Peak amplitude, in pixels, of the gentle per-column surface unevenness added
+/// to a pile crest. Deliberately sub-pixel-ish (about one pixel) so the dusting
+/// still reads as a smooth, thin surface rather than a noisy snowbank. Set to
+/// `0.0` to render a perfectly smooth crest.
+const PILE_UNEVENNESS_PX: f32 = 1.0;
+
+/// Near-opaque white used for the solid body of a pile.
+const PILE_BODY_ALPHA: f32 = 0.9;
+
+/// Draw a settled pile span into `buf` as a near-opaque white surface whose top
+/// is continuous across bucket seams and softly anti-aliased.
+///
+/// # Approach: neighbour-interpolated crest with sub-pixel top coverage
+///
+/// `renderables()` yields one [`Renderable::Pile`] per accumulation bucket, so
+/// a single call cannot see its neighbours on its own. Rather than feather the
+/// seams blindly (option *a*), the sim now hands each span the pile-surface y at
+/// the centres of its left and right neighbours (`left_top_y` / `right_top_y`),
+/// a minimal read-only extension of the sim->render contract that keeps `sim`
+/// the sole owner of heights (option *b*). For every column in the span this
+/// function linearly interpolates the surface y between this bucket's centre
+/// (`top_y`) and the relevant neighbour's centre, so adjacent buckets of
+/// differing height join with a smooth slope instead of a vertical staircase
+/// step.
+///
+/// On top of the interpolated surface a small deterministic per-column
+/// perturbation ([`PILE_UNEVENNESS_PX`]) adds gentle realism. The top edge is
+/// anti-aliased by fractional vertical coverage: the pixel the sub-pixel
+/// surface falls inside gets partial alpha proportional to how much of it the
+/// snow covers, so the crest is soft rather than a hard line. The surface is
+/// clamped so it never draws above `y = 0` or below `base_y`.
+#[allow(clippy::too_many_arguments)]
 fn draw_pile(
     buf: &mut [Bgra],
     width: i32,
@@ -355,16 +397,76 @@ fn draw_pile(
     right: f32,
     top_y: f32,
     base_y: f32,
+    left_top_y: f32,
+    right_top_y: f32,
 ) {
     let x0 = left.floor() as i32;
     let x1 = right.ceil() as i32;
-    let y0 = top_y.floor() as i32;
-    let y1 = base_y.ceil() as i32;
-    for y in y0..y1 {
-        // Fade the topmost pixel row for a soft crest.
-        let a = if y == y0 { 0.6 } else { 0.85 };
-        for x in x0..x1 {
-            blend_white(buf, width, height, x, y, a);
+    if x1 <= x0 {
+        return;
+    }
+    // Bucket centre and the two neighbour centres (one bucket width away).
+    let bucket_w = right - left;
+    if bucket_w <= 0.0 {
+        return;
+    }
+    let center = (left + right) * 0.5;
+
+    for x in x0..x1 {
+        let px = x as f32 + 0.5;
+        // Interpolate the surface between this centre and the neighbour on the
+        // side `px` lies on. `t` is 0 at the centre and 1 at the neighbour
+        // centre (one bucket width away), clamped so the span never reaches
+        // past the midpoint between centres before the neighbour's own span
+        // takes over.
+        let surface = if px <= center {
+            let t = ((center - px) / bucket_w).clamp(0.0, 0.5);
+            lerp(top_y, left_top_y, t)
+        } else {
+            let t = ((px - center) / bucket_w).clamp(0.0, 0.5);
+            lerp(top_y, right_top_y, t)
+        };
+
+        // Gentle deterministic unevenness: a smooth sub-pixel wobble keyed off
+        // the absolute column so it is stable frame to frame and seam-free.
+        let surface = surface + pile_wobble(px);
+
+        // Keep the crest on-screen and never below the base.
+        let surface = surface.clamp(0.0, base_y);
+        if surface >= base_y {
+            continue;
+        }
+
+        // Anti-aliased top: the row the sub-pixel surface falls inside gets
+        // coverage equal to the fraction of that pixel below the surface line.
+        let top_row = surface.floor() as i32;
+        let coverage = 1.0 - (surface - surface.floor());
+        blend_white(buf, width, height, x, top_row, coverage * PILE_BODY_ALPHA);
+
+        // Solid near-opaque body from the next row down to the base.
+        let y_start = top_row + 1;
+        let y_end = base_y.ceil() as i32;
+        for y in y_start..y_end {
+            blend_white(buf, width, height, x, y, PILE_BODY_ALPHA);
         }
     }
+}
+
+/// Linear interpolation between `a` and `b` by fraction `t`.
+#[inline]
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Small deterministic surface wobble for column `px`, in pixels, peaking at
+/// [`PILE_UNEVENNESS_PX`]. Sum of two incommensurate sines so the crest is
+/// gently irregular without an obvious repeat, and continuous across seams
+/// (it depends only on the absolute column, not the bucket).
+#[inline]
+fn pile_wobble(px: f32) -> f32 {
+    if PILE_UNEVENNESS_PX == 0.0 {
+        return 0.0;
+    }
+    let w = (px * 0.17).sin() * 0.6 + (px * 0.07 + 1.3).sin() * 0.4;
+    w * PILE_UNEVENNESS_PX
 }

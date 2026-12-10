@@ -129,11 +129,20 @@ pub enum Renderable {
     /// A settled snow pile covering one bucket: a horizontal span
     /// `[left, right)` whose top sits at `top_y` (the pile surface) and whose
     /// base rests on `base_y` (the landing surface for that column).
+    ///
+    /// `left_top_y` and `right_top_y` carry the pile-surface y at the *centers*
+    /// of the neighbouring buckets (clamped to this bucket's own `top_y` at the
+    /// field edges, or where a neighbour is empty). They let the renderer
+    /// interpolate a continuous, non-staircase top surface across bucket seams
+    /// without owning the height model itself: `sim` remains the sole owner of
+    /// pile heights, and this is purely read-only neighbour context.
     Pile {
         left: f32,
         right: f32,
         top_y: f32,
         base_y: f32,
+        left_top_y: f32,
+        right_top_y: f32,
     },
 }
 
@@ -295,6 +304,25 @@ impl SnowField {
     fn pile_surface_y(&self, x: f32) -> f32 {
         let base = geom::landing_surface(x, f32::NEG_INFINITY, &self.obstacles, self.floor_y());
         base - self.piles[self.bucket_of(x)]
+    }
+
+    /// Pile-surface y at the center of a neighbouring bucket, for the renderer
+    /// to interpolate a continuous crest across seams. `neighbor` is the
+    /// neighbour's index (`None` at a field edge). When the neighbour is off
+    /// the field it falls back to this bucket's own `own_top_y` so edge seams
+    /// stay flat; when the neighbour exists but holds no pile, its bare landing
+    /// surface (its base) is returned so the crest slopes down to meet the
+    /// surface instead of ending in a vertical cliff.
+    fn neighbor_top_y(&self, _bucket: usize, neighbor: Option<usize>, own_top_y: f32) -> f32 {
+        match neighbor {
+            Some(n) if n < self.piles.len() => {
+                let cx = self.bucket_center_x(n);
+                let base =
+                    geom::landing_surface(cx, f32::NEG_INFINITY, &self.obstacles, self.floor_y());
+                base - self.piles[n]
+            }
+            _ => own_top_y,
+        }
     }
 
     /// The bare landing surface (window top where covered, else floor) at the
@@ -558,11 +586,14 @@ impl SnowField {
             let cx = left + BUCKET_PX * 0.5;
             let base =
                 geom::landing_surface(cx, f32::NEG_INFINITY, &self.obstacles, self.floor_y());
+            let top_y = self.pile_surface_y(cx);
             Some(Renderable::Pile {
                 left,
                 right,
-                top_y: self.pile_surface_y(cx),
+                top_y,
                 base_y: base,
+                left_top_y: self.neighbor_top_y(b, b.checked_sub(1), top_y),
+                right_top_y: self.neighbor_top_y(b, Some(b + 1), top_y),
             })
         });
         flakes.chain(piles)
