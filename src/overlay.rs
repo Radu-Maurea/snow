@@ -39,7 +39,8 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
     RegisterClassW, SetWindowLongPtrW, SetWindowPos, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    GWLP_USERDATA, HCURSOR, HICON, HMENU, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, WINDOW_EX_STYLE,
+    GWLP_USERDATA, HCURSOR, HICON, HMENU, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_TIMER,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_POPUP,
@@ -198,7 +199,16 @@ pub fn resize_overlay(hwnd: HWND, monitor: MonitorInfo) -> bool {
 }
 
 /// Move/resize `hwnd` to exactly cover `monitor`, topmost and without stealing
-/// activation.
+/// activation, and make it visible.
+///
+/// `SWP_SHOWWINDOW` is included so the overlay is actually shown: a layered
+/// window that is never made visible accepts `UpdateLayeredWindow` but composites
+/// nothing to the screen, so no snow appears. Because this runs from both
+/// [`create_overlay`] and [`resize_overlay`], the window ends up visible on the
+/// initial-create and resize-in-place paths alike. `SWP_NOACTIVATE` keeps the
+/// overlay from stealing focus, and the click-through / no-activate extended
+/// styles (`WS_EX_TRANSPARENT` / `WS_EX_NOACTIVATE`) are untouched, so showing
+/// the window does not make it input-capturing or activatable.
 pub fn position_to_monitor(hwnd: HWND, monitor: &MonitorInfo) {
     unsafe {
         let _ = SetWindowPos(
@@ -208,7 +218,7 @@ pub fn position_to_monitor(hwnd: HWND, monitor: &MonitorInfo) {
             monitor.bounds.top,
             monitor.width(),
             monitor.height(),
-            SWP_NOACTIVATE,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
     }
 }
