@@ -13,6 +13,13 @@ path = "src/main.rs"
 # physics compiles and is unit-tested on the Linux host.
 fastrand = "2"
 
+[build-dependencies]
+# Compiles assets/app.rc and links the snowflake icon resource into snow.exe
+# (see build.rs). Uses the resource compiler on the host (llvm-windres for the
+# gnu Windows target); a no-op on non-Windows targets. The icon's own
+# rasterizer deps (resvg/ico) live in tools/icongen, NOT in this crate.
+embed-resource = "3"
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
     "Win32_Foundation",

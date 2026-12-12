@@ -14,15 +14,16 @@
 //! it. The owner window is a normal hidden window (no timer, no painting), so
 //! it costs nothing while idle. All `unsafe` Win32 calls are localized here.
 
-use windows::core::Result;
+use crate::icon::ICON_RESOURCE_ID;
+use windows::core::{Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, SetForegroundWindow,
-    TrackPopupMenu, IDI_APPLICATION, MF_CHECKED, MF_STRING, MF_UNCHECKED,
-    TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
+    TrackPopupMenu, MF_CHECKED, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
 };
 
 /// The `WM_APP`-based message the tray icon posts to its owner window on mouse
@@ -49,7 +50,27 @@ impl Tray {
     /// [`TRAY_CALLBACK_MSG`] and `WM_COMMAND`).
     pub fn new(owner: HWND) -> Result<Self> {
         unsafe {
-            let hicon = LoadIconW(None, IDI_APPLICATION)?;
+            // Load the SAME snowflake icon that build.rs embeds into snow.exe
+            // (assets/app.rc, resource id ICON_RESOURCE_ID) so the tray icon
+            // and the exe/taskbar/Alt-Tab icon are one resource. The icon is
+            // loaded from this module's instance, not a stock Win32 icon.
+            //
+            // The integer resource id is passed as a PCWSTR in the
+            // MAKEINTRESOURCE form: a pointer whose value IS the id (high bits
+            // zero), which LoadIconW interprets as a resource id rather than a
+            // name. In windows 0.58 this is `PCWSTR(id as usize as *const u16)`.
+            //
+            // Runtime fallback (only if the embedded resource is ever
+            // unavailable): load the committed file directly with
+            //   LoadImageW(None, w!("assets/icon.ico"), IMAGE_ICON, 0, 0,
+            //              LR_LOADFROMFILE | LR_DEFAULTSIZE) as HICON
+            // We deliberately prefer the embedded path so the exe and tray
+            // share a single resource.
+            let hinstance = GetModuleHandleW(None)?;
+            let hicon = LoadIconW(
+                hinstance,
+                PCWSTR(ICON_RESOURCE_ID as usize as *const u16),
+            )?;
             let mut data = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: owner,

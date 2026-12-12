@@ -1,0 +1,10 @@
+// Windows resource script for snow.exe.
+//
+// Embeds the multi-resolution snowflake icon. The numeric id (1) is the lowest
+// id in the file, so it becomes the application icon shown by Explorer, the
+// taskbar, and Alt-Tab. The same id is the ICON_RESOURCE_ID constant in
+// src/icon.rs, which src/tray.rs uses to load this exact resource for the tray.
+// Keep the id here in sync with ICON_RESOURCE_ID.
+//
+// The path is relative to this .rc file, so it resolves to assets/icon.ico.
+1 ICON "icon.ico"

@@ -62,6 +62,53 @@ Every Windows build sets `windows_subsystem = "windows"` so no console window
 appears (debug or release). Fatal startup errors are reported with a message
 box rather than written to a console, which does not exist for a windowed app.
 
+## Icon
+
+`snow` ships with its own application icon: an original six-armed hexagonal
+snowflake drawn in white and ice-blue on a transparent background. The artwork
+is our own (hand-authored in `assets/icon.svg`), so there are no third-party
+intellectual-property concerns. The same icon is used in two places and they
+are literally one embedded resource: the `.exe` icon that Explorer, the
+taskbar, and Alt-Tab show, and the system-tray icon.
+
+### Regenerating the icon
+
+The committed `assets/icon.ico` is a multi-resolution icon (16, 32, 48, and
+256 px, each with transparency) rasterized from `assets/icon.svg`. It is a
+checked-in artifact, not produced by the normal `cargo build`. A small
+host-run generator in `tools/icongen` rebuilds it:
+
+```
+cd tools/icongen
+cargo run
+```
+
+The generator rasterizes the SVG with the `resvg` + `ico` crates rather than a
+system tool, because the build host has no SVG rasterizer installed (no
+rsvg-convert, ImageMagick, or Inkscape). Those rasterizer dependencies live
+only in `tools/icongen` and are deliberately kept out of the `snow` crate's
+dependency graph, so they do not affect the overlay binary.
+
+### How the icon is embedded
+
+- `build.rs` calls `embed-resource` (a `[build-dependencies]` entry) to compile
+  the resource script `assets/app.rc` and link it into `snow.exe`. On the cross
+  `x86_64-pc-windows-gnu` target the resource is compiled with `llvm-windres`.
+- `assets/app.rc` references the icon by a numeric id: `1 ICON "icon.ico"`. The
+  lowest resource id becomes the application icon, so this is what Explorer, the
+  taskbar, and Alt-Tab display.
+- That id is kept in one place, `ICON_RESOURCE_ID` in `src/icon.rs`, which must
+  match the id in `assets/app.rc`. `src/tray.rs` loads the *same* embedded
+  resource at runtime with `LoadIconW` on the module instance
+  (`GetModuleHandleW(None)`), so the tray icon and the exe icon are a single
+  resource rather than two copies.
+- A documented runtime fallback exists in `src/tray.rs`: if the embedded
+  resource were ever unavailable, the tray could load `assets/icon.ico`
+  directly via `LoadImageW(None, w!("assets/icon.ico"), IMAGE_ICON, 0, 0,
+  LR_LOADFROMFILE | LR_DEFAULTSIZE)`. The embedded path is preferred because it
+  keeps the exe and tray icon identical and does not depend on a file next to
+  the binary.
+
 ## Efficiency design
 
 Keeping steady-state CPU low was a primary goal, addressed on four fronts:
@@ -116,10 +163,13 @@ run or link a Windows binary. Be precise about what that means:
 - `cargo check --target x86_64-pc-windows-gnu` type-checks **all** Windows code
   (monitor enumeration, window scanning, the layered-window renderer, the
   overlay windows, the tray, and the app loop) against the real `windows`-crate
-  Win32 API surface. It completes with **0 errors and 0 warnings**.
+  Win32 API surface. It completes with **0 errors and 0 warnings**. This check
+  also runs `build.rs`, which compiles and embeds the icon resource
+  (`assets/app.rc` -> `assets/icon.ico`) with `llvm-windres`, so the resource
+  compile is exercised here even though the icon's appearance is not.
 - `cargo test` runs the platform-independent logic on the host: the geometry /
   collision math (`geom`) and the snow physics, accumulation, and cursor-push
-  simulation (`sim`). All 15 unit tests pass.
+  simulation (`sim`). All **48** unit tests pass.
 
 **Requires a Windows 11 machine (NOT run or observed here):**
 
@@ -128,6 +178,16 @@ run or link a Windows binary. Be precise about what that means:
 - The system tray icon, its menu, and the toggle/quit commands at runtime.
 - Multi-monitor and mixed-DPI runtime behavior (overlay placement, per-display
   scaling, display-change rebuilds).
+- The snowflake icon's on-screen appearance: that the embedded resource shows
+  correctly in Explorer, the taskbar, Alt-Tab, and the system tray. The
+  resource compiles and embeds on the host, but how it looks must be confirmed
+  on Windows.
+
+A full `cargo build --target x86_64-pc-windows-gnu` cannot complete on this
+host: it fails at the final link step because the mingw linker
+(`x86_64-w64-mingw32-gcc`) is not installed. This is a pre-existing limitation
+of the Linux build host, not something the icon work introduced, which is why
+`cargo check` (not `cargo build`) is the Windows-target gate.
 
 No runtime, visual, or GPU behavior was executed on this host. Those aspects
 should be validated by building and running `snow.exe` on Windows 11.

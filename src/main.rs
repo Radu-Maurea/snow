@@ -20,6 +20,10 @@ mod sim;
 // Win32-backed modules (type-checked via cross `cargo check`, only built on Windows).
 #[cfg(windows)]
 mod app;
+// Shared id of the embedded snowflake icon resource (used by the exe resource
+// script and the tray). Only needed on Windows, where the resource exists.
+#[cfg(windows)]
+mod icon;
 #[cfg(windows)]
 mod monitor;
 #[cfg(windows)]
