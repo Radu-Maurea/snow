@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  icon.svg - ORIGINAL artwork hand-authored for the `snow` project.
+  A six-armed, hexagonally symmetric snowflake drawn from primitive shapes
+  (lines, circles) so it stays easy to tweak. White (#ffffff) and ice-blue
+  (#cfe9ff, #9ecbff) on a transparent background. Stroke widths are kept
+  chunky on purpose so the flake still reads when rasterized down to 16x16.
+  Not copied or downloaded: every path/primitive below is our own.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!--
+    One arm is drawn pointing straight up from the centre (128,128), then the
+    whole arm group is cloned five times at 60-degree steps for hexagonal
+    symmetry. Edit the `#arm` group to restyle every arm at once.
+  -->
+  <defs>
+    <!-- A single snowflake arm, origin at the hub (128,128), pointing up. -->
+    <g id="arm">
+      <!-- main spine -->
+      <line x1="128" y1="128" x2="128" y2="34"
+            stroke="#ffffff" stroke-width="11" stroke-linecap="round"/>
+      <!-- ice-blue inner highlight along the spine -->
+      <line x1="128" y1="124" x2="128" y2="44"
+            stroke="#9ecbff" stroke-width="4" stroke-linecap="round"/>
+
+      <!-- lower pair of side branches -->
+      <line x1="128" y1="92" x2="104" y2="68"
+            stroke="#ffffff" stroke-width="8" stroke-linecap="round"/>
+      <line x1="128" y1="92" x2="152" y2="68"
+            stroke="#ffffff" stroke-width="8" stroke-linecap="round"/>
+
+      <!-- upper pair of side branches (shorter) -->
+      <line x1="128" y1="62" x2="110" y2="44"
+            stroke="#cfe9ff" stroke-width="7" stroke-linecap="round"/>
+      <line x1="128" y1="62" x2="146" y2="44"
+            stroke="#cfe9ff" stroke-width="7" stroke-linecap="round"/>
+
+      <!-- fine forked tip -->
+      <line x1="128" y1="40" x2="119" y2="28"
+            stroke="#ffffff" stroke-width="6" stroke-linecap="round"/>
+      <line x1="128" y1="40" x2="137" y2="28"
+            stroke="#ffffff" stroke-width="6" stroke-linecap="round"/>
+      <!-- small ice-blue buds at each branch junction -->
+      <circle cx="104" cy="68" r="4.5" fill="#cfe9ff"/>
+      <circle cx="152" cy="68" r="4.5" fill="#cfe9ff"/>
+    </g>
+  </defs>
+
+  <!-- six arms at 60-degree spacing around the hub -->
+  <use href="#arm" transform="rotate(0 128 128)"/>
+  <use href="#arm" transform="rotate(60 128 128)"/>
+  <use href="#arm" transform="rotate(120 128 128)"/>
+  <use href="#arm" transform="rotate(180 128 128)"/>
+  <use href="#arm" transform="rotate(240 128 128)"/>
+  <use href="#arm" transform="rotate(300 128 128)"/>
+
+  <!-- central hub: layered circles give a bright, legible core at 16px -->
+  <circle cx="128" cy="128" r="20" fill="#9ecbff"/>
+  <circle cx="128" cy="128" r="13" fill="#ffffff"/>
+  <circle cx="128" cy="128" r="6" fill="#cfe9ff"/>
+</svg>

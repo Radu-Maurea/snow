@@ -1,0 +1,19 @@
+# Host-only icon generator for the `snow` project.
+#
+# This is a STANDALONE crate (deliberately NOT a workspace member of `snow`)
+# so that resvg / tiny_skia / ico never enter the shipped `snow` binary's
+# dependency graph or its Windows-target build. It runs only on the build
+# host to rasterize ../../assets/icon.svg into ../../assets/icon.ico.
+[package]
+name = "icongen"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "icongen"
+path = "src/main.rs"
+
+[dependencies]
+resvg = "0.45"
+ico = "0.4"
