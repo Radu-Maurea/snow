@@ -29,11 +29,20 @@ const DEFAULT_DUSTING_CAP: f32 = 6.0;
 
 /// Default growth rate, in pixels per second, at which a bucket's pile creeps
 /// toward [`Config::dusting_cap`] once its growth delay has elapsed. Kept low
-/// so the dusting builds gradually and never pops in, but comfortably above the
-/// default [`Config::melt_rate`] so accumulation can actually form and then
-/// hover near the cap (melt only trims it back). Default for
-/// [`Config::growth_rate`].
+/// so the dusting builds gradually and never pops in. Passive melt defaults off
+/// (see [`DEFAULT_MELT_RATE`]), so a formed dusting persists at its cap until
+/// actively removed by the cursor or a window move rather than being trimmed
+/// back. Default for [`Config::growth_rate`].
 const DEFAULT_GROWTH_RATE: f32 = 3.0;
+
+/// Default passive melt rate, in pixels per second. Zero by default so a formed
+/// pile PERSISTS at its cap and gathers like settled snow, rather than slowly
+/// decaying once active snowfall moves off its column. Removal is left entirely
+/// to the cursor ([`SnowField::apply_cursor`]) and window-move dispersal
+/// ([`SnowField::disperse_region`]); [`Config::dusting_cap`] still bounds how
+/// tall a pile can grow. Kept as a tunable so a user can dial in a slow melt by
+/// raising [`Config::melt_rate`] above zero. Default for [`Config::melt_rate`].
+const DEFAULT_MELT_RATE: f32 = 0.0;
 
 /// Default base growth delay, in seconds: the fixed part of the per-bucket wait
 /// before a pile may start growing. The full delay also adds the time a flake
@@ -75,8 +84,13 @@ pub struct Config {
     /// timer-driven growth never targets more than this; it is the hard clamp
     /// shared by growth and cursor/dispersal physics.
     pub max_pile: f32,
-    /// Melt rate in pixels per second applied to every pile (slow decay keeps
-    /// piles from permanently maxing out and bounds long-run memory/visuals).
+    /// Passive melt rate in pixels per second applied to every pile each step.
+    /// Defaults to `0.0` (see [`DEFAULT_MELT_RATE`]) so piles PERSIST at their
+    /// cap and gather like settled snow; removal is then only via the cursor
+    /// ([`SnowField::apply_cursor`]) or a window move
+    /// ([`SnowField::disperse_region`]). Raise this above zero to re-enable a
+    /// slow decay; the melt step in [`SnowField::step`] is guarded on
+    /// `melt_rate > 0.0`, so the field stays a functional tunable knob.
     pub melt_rate: f32,
     /// Low "dusting" height, in pixels, that timer-driven growth creeps a pile
     /// toward. Kept well under `max_pile` so accumulation reads as a thin
@@ -102,7 +116,7 @@ impl Default for Config {
             fall_speed: 90.0,
             wind: 25.0,
             max_pile: 40.0,
-            melt_rate: 1.5,
+            melt_rate: DEFAULT_MELT_RATE,
             dusting_cap: DEFAULT_DUSTING_CAP,
             growth_rate: DEFAULT_GROWTH_RATE,
             base_growth_delay: DEFAULT_BASE_GROWTH_DELAY,
@@ -552,7 +566,9 @@ impl SnowField {
         // Timer-driven dusting growth, gated on active snowfall (Issue C).
         self.grow_piles(dt);
 
-        // Slow melt so piles never stay pinned at the cap forever.
+        // Optional passive melt. Off by default (melt_rate = 0.0) so piles
+        // persist at their cap and gather like settled snow; guarded so a
+        // user-set positive melt_rate still slowly decays every pile.
         if self.cfg.melt_rate > 0.0 {
             let melt = self.cfg.melt_rate * dt;
             for h in &mut self.piles {
@@ -1423,6 +1439,126 @@ mod tests {
         assert!(
             total > 0.0,
             "piles should grow while snow is actively falling, got total {total}"
+        );
+    }
+
+    // --- Issue 2: caps persist by default (passive melt off) -------------
+
+    #[test]
+    fn default_config_has_no_passive_melt() {
+        // The persist-by-default knob: the shipped default must leave passive
+        // melt off so formed caps gather rather than decay.
+        assert_eq!(Config::default().melt_rate, 0.0);
+    }
+
+    #[test]
+    fn pile_persists_over_many_steps_with_default_config() {
+        // A formed pile must not decay over many steps under the default config
+        // when no cursor or window move acts on it (Issue 2). density = 0 keeps
+        // new snowfall out so we measure the existing cap in isolation.
+        let mut c = cfg();
+        c.density = 0; // no new snowfall, no growth.
+        let mut field = SnowField::new_seeded(400.0, 600.0, c, 201);
+        field.set_obstacles(vec![]);
+        for _ in 0..10 {
+            field.accumulate(200.0, 3.0);
+        }
+        let before = field.pile_height_at(200.0);
+        assert!(before > 0.0, "a pile should have formed");
+        // Run a long time; with the default melt_rate = 0.0 the height holds.
+        for _ in 0..500 {
+            field.step(0.05);
+        }
+        assert_eq!(
+            field.pile_height_at(200.0),
+            before,
+            "pile must persist unchanged with the default (no-melt) config"
+        );
+    }
+
+    #[test]
+    fn persisted_pile_is_cleared_by_cursor() {
+        // The persisted pile is still fully removable by the cursor within
+        // radius (removal path #1 is unchanged by the no-melt default).
+        let mut c = cfg();
+        c.density = 0;
+        let mut field = SnowField::new_seeded(400.0, 600.0, c, 202);
+        field.set_obstacles(vec![]);
+        for _ in 0..10 {
+            field.accumulate(200.0, 3.0);
+        }
+        let before = field.pile_height_at(200.0);
+        assert!(before > 0.0);
+        // Let it persist a while first to prove it is a settled, non-melting cap.
+        for _ in 0..100 {
+            field.step(0.05);
+        }
+        assert_eq!(field.pile_height_at(200.0), before, "pile persisted pre-cursor");
+        // Cursor at the pile surface clears the column.
+        field.apply_cursor(Vec2::new(200.0, field.floor_y() - before), 60.0, 200.0);
+        assert_eq!(
+            field.pile_height_at(200.0),
+            0.0,
+            "cursor within radius must clear the persisted pile"
+        );
+    }
+
+    #[test]
+    fn persisted_pile_is_thinned_by_disperse_region() {
+        // The persisted pile is still thinned/removed by a window-move
+        // dispersal over its region (removal path #2 is unchanged).
+        let mut c = cfg();
+        c.density = 0;
+        let mut field = SnowField::new_seeded(600.0, 400.0, c, 203);
+        field.set_obstacles(vec![]);
+        for _ in 0..10 {
+            field.accumulate(200.0, 3.0);
+        }
+        let before = field.pile_height_at(200.0);
+        assert!(before > 0.0);
+        // Persist a while to prove no melt, then disperse the region over it.
+        for _ in 0..100 {
+            field.step(0.05);
+        }
+        assert_eq!(field.pile_height_at(200.0), before, "pile persisted pre-dispersal");
+        field.disperse_region(Rect::new(100, 0, 300, 400), field.cfg.dispersal_strength);
+        assert!(
+            field.pile_height_at(200.0) < before,
+            "disperse_region must thin the persisted pile"
+        );
+    }
+
+    #[test]
+    fn positive_melt_rate_still_decays_a_pile() {
+        // Regression guard: the melt_rate knob remains functional. A user-set
+        // positive melt_rate must still decay a pile over steps.
+        let mut c = cfg();
+        c.density = 0; // no growth to counteract the melt.
+        c.melt_rate = 2.0; // user re-enables a slow melt.
+        let mut field = SnowField::new_seeded(400.0, 600.0, c, 204);
+        field.set_obstacles(vec![]);
+        for _ in 0..10 {
+            field.accumulate(200.0, 3.0);
+        }
+        let before = field.pile_height_at(200.0);
+        assert!(before > 0.0);
+        // A few steps at 2.0 px/s should visibly reduce the height.
+        for _ in 0..10 {
+            field.step(0.05);
+        }
+        let after = field.pile_height_at(200.0);
+        assert!(
+            after < before,
+            "a positive melt_rate must still decay the pile ({after} < {before})"
+        );
+        // And enough melt drives it all the way to zero.
+        for _ in 0..200 {
+            field.step(0.05);
+        }
+        assert_eq!(
+            field.pile_height_at(200.0),
+            0.0,
+            "sustained positive melt_rate should fully melt the pile"
         );
     }
 }
