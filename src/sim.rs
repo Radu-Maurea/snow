@@ -76,6 +76,27 @@ const DISPERSAL_SHED_FRACTION: f32 = 0.5;
 /// visible on screen.
 const TOP_CULL_MARGIN_PX: f32 = 20.0;
 
+/// Shoulder width, in buckets, over which a window-top pile's RENDERED crest
+/// tapers down toward the window-top surface as it approaches each edge of the
+/// window's covered span (Issue 3). This is a look knob, not a physics change:
+/// the stored pile heights in [`SnowField::piles`] are untouched (persistence,
+/// cap, cursor and dispersal logic keep operating on the real heights). The
+/// taper only shapes the `top_y` exposed through [`Renderable::Pile`] so the
+/// outermost covered buckets read as a soft, rounded settled-snow shoulder
+/// instead of a flat-topped vertical cliff at the window edge. Widen this for a
+/// longer, more gradual shoulder; set it to `0.0` to disable the shoulder and
+/// render a flat crest right up to the edge.
+const EDGE_SHOULDER_BUCKETS: f32 = 3.0;
+
+/// Fraction of a pile's full height that its RENDERED crest tapers down to at
+/// the outermost covered bucket, right at a window edge (Issue 3). `0.0` brings
+/// the shoulder all the way down to the window-top surface at the edge; a small
+/// positive value (e.g. `0.15`) leaves a rounded lip of snow at the very edge.
+/// Kept strictly in `[0.0, 1.0]`; values outside that are clamped. This is a
+/// companion look knob to [`EDGE_SHOULDER_BUCKETS`] and, like it, never changes
+/// the stored pile heights, only the exposed `top_y`.
+const EDGE_SHOULDER_MIN_FRACTION: f32 = 0.0;
+
 /// Tunable parameters controlling how the snow looks and moves.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -411,14 +432,107 @@ impl SnowField {
                 let own_surface = self.surface_of_bucket(bucket);
                 let neighbor_surface = self.surface_of_bucket(n);
                 // Break smoothing at a surface discontinuity or where the
-                // neighbour holds no pile: keep the crest flat here.
+                // neighbour holds no pile: keep the crest flat here. This is the
+                // no-tendril guarantee (Issue A) and it is preserved verbatim:
+                // across a window edge the crest never slopes toward the
+                // far-below floor, so the shoulder stays contained inside the
+                // span.
                 if neighbor_surface != own_surface || self.piles[n] <= 0.0 {
                     return own_top_y;
                 }
-                neighbor_surface - self.piles[n]
+                // Same surface with a pile: hand back the neighbour's
+                // SHOULDER-ADJUSTED crest so the rounded taper is self-
+                // consistent across the seam (Issue 3). Within a window span the
+                // neighbour is itself tapered near the edge, so interpolating
+                // toward its shoulder-adjusted top keeps the rounded falloff
+                // smooth rather than reintroducing the untapered full height.
+                self.shoulder_adjusted_top_y(n)
             }
             _ => own_top_y,
         }
+    }
+
+    /// Number of buckets from `bucket` to the nearest edge of the contiguous
+    /// run of buckets sharing its landing surface, counting outward in the
+    /// cheaper direction. The outermost bucket of a covered span returns `0`
+    /// (it sits right at an edge); an interior bucket returns how many buckets
+    /// lie between it and the closest edge. A field-edge bucket counts the
+    /// field boundary as an edge too.
+    ///
+    /// Used only to shape the RENDERED shoulder (Issue 3); it reads
+    /// [`surface_of_bucket`](Self::surface_of_bucket), so the run it measures is
+    /// exactly the window's covered horizontal span (a different surface on
+    /// either side is the span boundary).
+    fn edge_distance_buckets(&self, bucket: usize) -> usize {
+        let own_surface = self.surface_of_bucket(bucket);
+        let len = self.piles.len();
+
+        // Distance to the left boundary (a differing surface or the field edge).
+        let mut left = 0usize;
+        let mut i = bucket;
+        while i > 0 && self.surface_of_bucket(i - 1) == own_surface {
+            left += 1;
+            i -= 1;
+        }
+
+        // Distance to the right boundary.
+        let mut right = 0usize;
+        let mut j = bucket;
+        while j + 1 < len && self.surface_of_bucket(j + 1) == own_surface {
+            right += 1;
+            j += 1;
+        }
+
+        left.min(right)
+    }
+
+    /// The RENDER-SURFACE-adjusted exposed `top_y` for `bucket`: the pile's
+    /// crest after the edge shoulder (Issue 3) is applied.
+    ///
+    /// For a bucket resting on the bare floor (a continuous surface) this is
+    /// exactly [`pile_surface_y`](Self::pile_surface_y) with no shoulder: the
+    /// floor has no window edge to round off. For a bucket covered by a window
+    /// (a raised surface), the crest tapers DOWN toward the window-top surface
+    /// over the last [`EDGE_SHOULDER_BUCKETS`] buckets near each edge, using a
+    /// smoothstep (rounded) falloff so the shoulder reads as settled snow rather
+    /// than a linear ramp. The taper only lowers the crest within the covered
+    /// span: it is bounded to `[surface, surface - pile_height]`, so it never
+    /// drops below the window-top surface and never rises above the untapered
+    /// crest, and it is never computed for an uncovered column, so it can never
+    /// slope onto the adjacent desktop bucket (no tendril).
+    ///
+    /// The stored `self.piles[bucket]` height is never modified here; this is a
+    /// pure read-side shaping of the exposed surface, so persistence, the
+    /// dusting cap, the cursor scatter and the window-move dispersal all keep
+    /// operating on the real accumulated heights.
+    fn shoulder_adjusted_top_y(&self, bucket: usize) -> f32 {
+        let surface = self.surface_of_bucket(bucket);
+        let height = self.piles[bucket];
+        let full_top = surface - height;
+
+        // No shoulder on the continuous bare floor, with no pile, or when the
+        // knob disables it: expose the untapered crest.
+        if EDGE_SHOULDER_BUCKETS <= 0.0 || height <= 0.0 || surface >= self.floor_y() {
+            return full_top;
+        }
+
+        let dist = self.edge_distance_buckets(bucket) as f32;
+        if dist >= EDGE_SHOULDER_BUCKETS {
+            return full_top; // interior bucket: full, untapered height.
+        }
+
+        // Rounded (smoothstep) ease from the edge inward: `t` is 0 at the
+        // outermost covered bucket and 1 once we are EDGE_SHOULDER_BUCKETS in.
+        let t = (dist / EDGE_SHOULDER_BUCKETS).clamp(0.0, 1.0);
+        let eased = t * t * (3.0 - 2.0 * t);
+        let min_fraction = EDGE_SHOULDER_MIN_FRACTION.clamp(0.0, 1.0);
+        // Crest height fraction grows from `min_fraction` at the edge to the
+        // full `1.0` at the inner end of the shoulder band.
+        let fraction = min_fraction + (1.0 - min_fraction) * eased;
+        let shaped_height = height * fraction;
+        // Bounded within the span: never below the surface, never above the
+        // untapered crest.
+        surface - shaped_height
     }
 
     /// The bare landing surface (window top where covered, else floor) at the
@@ -746,7 +860,13 @@ impl SnowField {
             let cx = left + BUCKET_PX * 0.5;
             let base =
                 geom::landing_surface(cx, f32::NEG_INFINITY, &self.obstacles, self.floor_y());
-            let top_y = self.pile_surface_y(cx);
+            // Expose the shoulder-adjusted crest (Issue 3): within a window's
+            // covered span the outermost buckets taper down to a rounded
+            // shoulder, while bare-floor and interior buckets keep full height.
+            // Neighbour context is derived from the same shoulder-adjusted
+            // surface so the rendered crest is self-consistent, with the
+            // cross-surface break at the edge still preserved by neighbor_top_y.
+            let top_y = self.shoulder_adjusted_top_y(b);
             Some(Renderable::Pile {
                 left,
                 right,
@@ -1409,6 +1529,195 @@ mod tests {
         assert_eq!(field.pile_height_at(108.0), 0.0);
         let right = field.neighbor_top_y(b, Some(b + 1), own_top);
         assert_eq!(right, own_top, "empty neighbour => flat crest, no down-slope");
+    }
+
+    // --- Issue 3: rounded edge shoulder contained within the window span -
+
+    /// Build a field with a single window whose top edge sits at `top_y`,
+    /// covering x in `[left, right)`, and fill a uniform pile of the given
+    /// height across every covered bucket. Returns the field and the inclusive
+    /// range of fully-covered bucket indices.
+    fn field_with_uniform_covered_pile(
+        width: f32,
+        height: f32,
+        win: Rect,
+        pile_h: f32,
+    ) -> (SnowField, usize, usize) {
+        let mut c = cfg();
+        c.density = 0;
+        c.melt_rate = 0.0;
+        let mut field = SnowField::new_seeded(width, height, c, 301);
+        field.set_obstacles(vec![win]);
+        // Fill a uniform pile on every bucket whose centre the window covers.
+        let mut first = None;
+        let mut last = 0usize;
+        for b in 0..field.piles.len() {
+            let cx = field.bucket_center_x(b);
+            if win.covers_column(cx) {
+                field.piles[b] = pile_h;
+                first.get_or_insert(b);
+                last = b;
+            }
+        }
+        (field, first.expect("window covered no bucket"), last)
+    }
+
+    #[test]
+    fn edge_buckets_taper_below_interior_crest() {
+        // (a) Within a window's covered span, the exposed crest of the outermost
+        // covered buckets near each edge is LOWER-height (a larger y, closer to
+        // the surface) than the interior buckets: the crest tapers down over the
+        // last EDGE_SHOULDER_BUCKETS buckets.
+        let win = Rect::new(0, 200, 400, 600); // top at y=200, covers x in [0,400)
+        let (field, first, last) = field_with_uniform_covered_pile(800.0, 600.0, win, 10.0);
+
+        let surface = field.surface_of_bucket(first);
+        assert_eq!(surface, 200.0, "covered buckets rest on the window top");
+
+        // Interior bucket far from either edge keeps the full crest height.
+        let interior = (first + last) / 2;
+        let interior_top = field.shoulder_adjusted_top_y(interior);
+        assert!(
+            (interior_top - (surface - 10.0)).abs() < 1e-4,
+            "interior crest should be full height (top_y = surface - pile_h)"
+        );
+
+        // Both edge buckets taper to a lower crest (greater y) than the interior.
+        let left_edge_top = field.shoulder_adjusted_top_y(first);
+        let right_edge_top = field.shoulder_adjusted_top_y(last);
+        assert!(
+            left_edge_top > interior_top,
+            "left edge crest must taper below interior ({left_edge_top} vs {interior_top})"
+        );
+        assert!(
+            right_edge_top > interior_top,
+            "right edge crest must taper below interior ({right_edge_top} vs {interior_top})"
+        );
+
+        // The taper is monotonic stepping inward from the left edge across the
+        // shoulder band (rounded falloff, strictly rising crest = falling y).
+        let mut prev = left_edge_top;
+        for k in 1..(EDGE_SHOULDER_BUCKETS as usize) {
+            let t = field.shoulder_adjusted_top_y(first + k);
+            assert!(
+                t <= prev + 1e-6,
+                "shoulder should rise monotonically inward (bucket {k})"
+            );
+            prev = t;
+        }
+    }
+
+    #[test]
+    fn shoulder_stays_within_span_and_above_surface() {
+        // (b) The taper never goes below the window-top surface and never
+        // produces a crest for the adjacent uncovered desktop bucket.
+        let win = Rect::new(0, 200, 400, 600);
+        let (field, first, last) = field_with_uniform_covered_pile(800.0, 600.0, win, 10.0);
+        let surface = field.surface_of_bucket(first);
+
+        // Every covered bucket's shoulder-adjusted crest stays in
+        // [surface - pile_h, surface]: never below the surface, never above the
+        // untapered crest.
+        for b in first..=last {
+            let top = field.shoulder_adjusted_top_y(b);
+            assert!(
+                top <= surface + 1e-6,
+                "crest must never drop below the window-top surface (bucket {b})"
+            );
+            assert!(
+                top >= surface - 10.0 - 1e-6,
+                "crest must never rise above the untapered pile (bucket {b})"
+            );
+        }
+
+        // The first uncovered desktop bucket to the right of the span has no
+        // pile at all, so renderables() never emits a Pile for it (no tendril).
+        let adjacent = last + 1;
+        assert!(adjacent < field.piles.len(), "there is a bucket past the span");
+        assert_eq!(
+            field.pile_height_at(field.bucket_center_x(adjacent)),
+            0.0,
+            "the adjacent uncovered bucket holds no pile"
+        );
+        let has_pile_past_edge = field
+            .renderables()
+            .filter_map(|r| match r {
+                Renderable::Pile { left, .. } => Some(left),
+                _ => None,
+            })
+            .any(|l| l >= win.right as f32);
+        assert!(
+            !has_pile_past_edge,
+            "no pile may be rendered past the window edge onto the desktop"
+        );
+    }
+
+    #[test]
+    fn interior_buckets_keep_full_crest_height() {
+        // (c) Buckets far from any edge keep the full, un-tapered crest height.
+        // Use a wide window so there is a comfortable interior region.
+        let win = Rect::new(0, 150, 800, 600);
+        let (field, first, last) = field_with_uniform_covered_pile(800.0, 600.0, win, 8.0);
+        let surface = field.surface_of_bucket(first);
+        let full_top = surface - 8.0;
+
+        // Every bucket at least EDGE_SHOULDER_BUCKETS away from both edges is
+        // untapered.
+        let band = EDGE_SHOULDER_BUCKETS as usize;
+        for b in (first + band)..=(last - band) {
+            let top = field.shoulder_adjusted_top_y(b);
+            assert!(
+                (top - full_top).abs() < 1e-4,
+                "interior bucket {b} must keep full crest height ({top} vs {full_top})"
+            );
+        }
+    }
+
+    #[test]
+    fn shoulder_preserves_no_cross_surface_slope() {
+        // (d) The no-tendril guarantee still holds with the shoulder in place:
+        // neighbor_top_y for an edge bucket toward the empty/different-surface
+        // desktop neighbour returns that edge bucket's own (shoulder-adjusted)
+        // top_y, not a value sloping toward the far-below floor.
+        let win = Rect::new(0, 200, 200, 600); // covers x in [0,200)
+        let (field, _first, last) = field_with_uniform_covered_pile(400.0, 600.0, win, 10.0);
+
+        let own_top = field.shoulder_adjusted_top_y(last);
+        // The right neighbour is the bare floor column (a different surface).
+        let right = field.neighbor_top_y(last, Some(last + 1), own_top);
+        assert_eq!(
+            right, own_top,
+            "crest must stay flat at the surface discontinuity, not slope to the floor"
+        );
+        // Sanity: that neighbour really is a far-below different surface.
+        let floor_surface = field.surface_of_bucket(last + 1);
+        assert!(
+            floor_surface > own_top + 100.0,
+            "floor neighbour really is a different, far-below surface"
+        );
+    }
+
+    #[test]
+    fn continuous_bare_floor_is_unaffected_by_shoulder() {
+        // The shoulder logic applies only to window-covered spans: a continuous
+        // bare-floor surface with no window edges keeps every crest at full
+        // height (no spurious taper from the field edges).
+        let mut c = cfg();
+        c.density = 0;
+        c.melt_rate = 0.0;
+        let mut field = SnowField::new_seeded(400.0, 300.0, c, 302);
+        field.set_obstacles(vec![]); // all floor: one continuous surface.
+        for b in 0..field.piles.len() {
+            field.piles[b] = 6.0;
+        }
+        let floor = field.floor_y();
+        for b in 0..field.piles.len() {
+            let top = field.shoulder_adjusted_top_y(b);
+            assert!(
+                (top - (floor - 6.0)).abs() < 1e-4,
+                "bare-floor bucket {b} must keep full crest height (no shoulder)"
+            );
+        }
     }
 
     // --- Issue B: snowfall resumes after a window-move dispersal ---------
