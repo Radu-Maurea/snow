@@ -1,8 +1,8 @@
 //! Multi-monitor enumeration (Win32).
 //!
 //! Enumerates every display attached to the virtual desktop with
-//! [`EnumDisplayMonitors`], reading each monitor's pixel bounds and work area
-//! with [`GetMonitorInfoW`] and its effective DPI with [`GetDpiForMonitor`].
+//! [`EnumDisplayMonitors`], reading each monitor's pixel bounds with
+//! [`GetMonitorInfoW`].
 //! The result ([`enumerate_monitors`]) is the basis for creating exactly one
 //! overlay window per display, which is why this is a first-class, non
 //! primary-only enumeration.
@@ -10,7 +10,7 @@
 //! # Coordinates and DPI
 //!
 //! Under `PER_MONITOR_AWARE_V2` (set once at startup in `main`) the `bounds`
-//! and `work_area` rectangles are reported in **physical pixels** in
+//! rectangle is reported in **physical pixels** in
 //! virtual-desktop space. The overlay sizes each window to `bounds`; the
 //! simulation then works in monitor-local pixels by subtracting the monitor
 //! origin (see [`crate::windows_scan`]).
@@ -20,16 +20,11 @@
 //! Enumeration is cheap and only performed at startup and on
 //! `WM_DISPLAYCHANGE` / `WM_DPICHANGED`, never per frame. All `unsafe` Win32
 //! calls are localized here behind the safe [`enumerate_monitors`] wrapper.
-//
-// The sole non-test consumer of this module is the app wiring added in a later
-// feature, so until then its public API reads as unused on a plain build.
-#![allow(dead_code)]
 
 use windows::Win32::Foundation::{BOOL, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
-use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 /// Information about a single display, gathered once per enumeration.
 #[derive(Clone, Copy, Debug)]
@@ -39,11 +34,10 @@ pub struct MonitorInfo {
     /// Full monitor rectangle in virtual-desktop physical pixels. The overlay
     /// window for this monitor is sized to exactly this rectangle.
     pub bounds: RECT,
-    /// Work area (monitor minus taskbar/appbars) in the same coordinate space.
+    /// Work area (monitor minus taskbar and other app bars) in the same
+    /// coordinate space. Snow rests on its bottom edge, i.e. the top of a
+    /// bottom taskbar.
     pub work_area: RECT,
-    /// Effective DPI (horizontal; Windows reports square DPI for `EFFECTIVE`).
-    /// `96` is the 100% baseline.
-    pub dpi: u32,
 }
 
 impl MonitorInfo {
@@ -57,9 +51,12 @@ impl MonitorInfo {
         self.bounds.bottom - self.bounds.top
     }
 
-    /// DPI scale factor relative to the 96-DPI baseline (e.g. `1.5` at 150%).
-    pub fn scale(&self) -> f32 {
-        self.dpi as f32 / 96.0
+    /// The y, in monitor-local pixels, where snow comes to rest when no window
+    /// is in the way: the bottom of the work area. That is the top of the
+    /// taskbar when it sits at the bottom, and the monitor's bottom edge when
+    /// the taskbar is elsewhere or auto-hidden.
+    pub fn floor_y(&self) -> i32 {
+        self.work_area.bottom - self.bounds.top
     }
 }
 
@@ -69,7 +66,7 @@ struct Collector {
 }
 
 /// Callback invoked once per monitor by [`EnumDisplayMonitors`]. Reads the
-/// monitor info and DPI and pushes a [`MonitorInfo`] into the collector carried
+/// monitor info and pushes a [`MonitorInfo`] into the collector carried
 /// in `lparam`.
 ///
 /// # Safety
@@ -91,14 +88,10 @@ unsafe extern "system" fn monitor_proc(
     };
 
     if GetMonitorInfoW(hmonitor, &mut mi).as_bool() {
-        // Fall back to the 96-DPI baseline if the DPI query fails.
-        let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
-        let _ = GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
         collector.monitors.push(MonitorInfo {
             handle: hmonitor,
             bounds: mi.rcMonitor,
             work_area: mi.rcWork,
-            dpi: dpi_x,
         });
     }
 

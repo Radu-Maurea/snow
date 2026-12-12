@@ -28,9 +28,6 @@
 //! the simulation is paused. On `WM_DISPLAYCHANGE` / `WM_DPICHANGED` the app is
 //! asked to re-enumerate monitors and resize. All `unsafe` Win32 calls are
 //! localized in this module.
-//
-// Consumed by the app wiring in a later feature; unused until then.
-#![allow(dead_code)]
 
 use windows::core::{Result, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -38,10 +35,10 @@ use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
-    RegisterClassW, SetWindowLongPtrW, SetWindowPos, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    GWLP_USERDATA, HCURSOR, HICON, HMENU, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    GWLP_USERDATA, HCURSOR, HICON, HMENU, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
     WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_TIMER,
+    WINDOW_STYLE, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_SETTINGCHANGE, SPI_SETWORKAREA,
     WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
     WS_POPUP,
 };
@@ -77,22 +74,28 @@ pub struct WindowState {
     pub renderer: Option<Renderer>,
     /// Set when the monitor layout changed and the app should re-enumerate.
     pub needs_rescan: bool,
+    /// Whether the window is currently hidden (snow paused for this monitor).
+    /// A layered window keeps showing its last frame until it is updated or
+    /// hidden, so pausing must hide it or the snow freezes on screen.
+    pub hidden: bool,
 }
 
 impl WindowState {
     /// Build the initial state for a monitor, sizing the field to the monitor's
     /// pixel bounds.
     fn new(monitor: MonitorInfo) -> Box<Self> {
-        let field = SnowField::new(
+        let mut field = SnowField::new(
             monitor.width() as f32,
             monitor.height() as f32,
             Config::default(),
         );
+        field.set_floor(monitor.floor_y() as f32);
         Box::new(Self {
             monitor,
             field,
             renderer: None,
             needs_rescan: false,
+            hidden: false,
         })
     }
 }
@@ -183,12 +186,15 @@ pub fn resize_overlay(hwnd: HWND, monitor: MonitorInfo) -> bool {
             state
                 .field
                 .resize(monitor.width() as f32, monitor.height() as f32);
+            state.field.set_floor(monitor.floor_y() as f32);
             if let Some(renderer) = state.renderer.as_mut() {
                 // Keep drawing with the old surface if the new one can't be
                 // allocated; the next successful resize/frame recovers.
                 let _ = renderer.resize(monitor.width(), monitor.height());
             }
             state.needs_rescan = false;
+            // `position_to_monitor` below re-shows the window.
+            state.hidden = false;
         })
         .is_some()
     };
@@ -220,6 +226,25 @@ pub fn position_to_monitor(hwnd: HWND, monitor: &MonitorInfo) {
             monitor.height(),
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
         );
+    }
+}
+
+/// Show or hide an overlay. A no-op when it is already in the requested state.
+///
+/// `ShowWindow` sends messages to the overlay's window procedure synchronously,
+/// so it is called here outside any [`with_state`] borrow.
+pub fn set_visible(hwnd: HWND, visible: bool) {
+    let changed = unsafe {
+        with_state(hwnd, |state| {
+            let changed = state.hidden == visible;
+            state.hidden = !visible;
+            changed
+        })
+    };
+    if changed == Some(true) {
+        unsafe {
+            let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
+        }
     }
 }
 
@@ -261,8 +286,6 @@ pub unsafe fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut WindowState) -> R) -
 /// * `WM_CREATE` stores the per-window state and creates the [`Renderer`].
 /// * `WM_DISPLAYCHANGE` / `WM_DPICHANGED` flag a monitor re-enumeration so the
 ///   app can resize/reposition the overlay.
-/// * `WM_TIMER` is the paint/animation tick (the app usually drives drawing
-///   directly, but a timer tick keeps the window responsive).
 /// * `WM_NCDESTROY` reclaims and drops the heap state.
 ///
 /// # Safety
@@ -297,8 +320,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 LRESULT(0)
             }
-            WM_TIMER => {
-                // The app owns frame pacing/drawing; nothing to do by default.
+            // The taskbar moved, resized, or toggled auto-hide: re-read the
+            // work area so snow keeps resting on the taskbar's top edge.
+            WM_SETTINGCHANGE if wparam.0 == SPI_SETWORKAREA.0 as usize => {
+                if let Some(state) = state_ptr(hwnd).as_mut() {
+                    state.needs_rescan = true;
+                }
                 LRESULT(0)
             }
             WM_DESTROY => LRESULT(0),

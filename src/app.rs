@@ -19,9 +19,9 @@
 //!   [`GetMessage`] with no timeout and the process goes fully idle (~0% CPU)
 //!   until the user interacts with the tray.
 //!
-//! Window-rect re-enumeration (the obstacle scan feeding snow accumulation on
-//! window tops) is throttled to [`RESCAN_INTERVAL`] rather than running per
-//! frame, and the cached rects are reused between scans.
+//! The full top-level window scan runs every [`RESCAN_INTERVAL`]. Between
+//! scans the known windows' rectangles are re-read every frame, which is cheap
+//! and keeps the snow in step with a window being dragged.
 //!
 //! On `WM_DISPLAYCHANGE` / `WM_DPICHANGED` the overlay set is rebuilt from a
 //! fresh monitor enumeration. The tray's **Quit** tears everything down
@@ -31,13 +31,18 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 use windows::core::Result;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::System::Threading::{
+    CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
+    TIMER_ALL_ACCESS,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW,
     MsgWaitForMultipleObjects, PeekMessageW, PostQuitMessage, RegisterClassW, TranslateMessage,
-    HMENU, HWND_MESSAGE, MSG, PM_REMOVE, QS_ALLINPUT, WINDOW_EX_STYLE, WM_APP, WM_COMMAND,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_QUIT, WNDCLASSW, WS_OVERLAPPED,
+    HMENU, HWND_MESSAGE, MSG, PM_REMOVE, QS_ALLINPUT, WINDOW_EX_STYLE, WM_COMMAND,
+    WM_DESTROY, WM_QUIT, WNDCLASSW, WS_OVERLAPPED,
 };
 
 use crate::geom::Vec2;
@@ -53,10 +58,10 @@ const TARGET_FPS: u32 = 60;
 /// Per-frame budget derived from [`TARGET_FPS`].
 const FRAME_BUDGET: Duration = Duration::from_nanos(1_000_000_000 / TARGET_FPS as u64);
 
-/// How often the top-level window rectangles are re-enumerated for collision.
-/// A few times per second keeps accumulation responsive to moved/closed windows
-/// without scanning every frame.
-const RESCAN_INTERVAL: Duration = Duration::from_millis(300);
+/// How often all top-level windows are re-enumerated, picking up newly opened
+/// windows and z-order changes. Positions of known windows are refreshed every
+/// frame regardless.
+const RESCAN_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Cursor influence radius in pixels: snow within this distance of the pointer
 /// is scattered. Kept small so the pointer only disturbs snow it is actually
@@ -70,18 +75,6 @@ const CURSOR_RADIUS: f32 = 35.0;
 /// `sim::step`, which now arcs any upward-pushed flake back down instead of
 /// letting it rise forever.
 const CURSOR_STRENGTH: f32 = 75.0;
-
-/// Minimum shift (Manhattan distance of a window's top-left corner, in
-/// virtual-desktop pixels) between two rescans for the move to count as a drag
-/// worth dispersing snow over. Comfortably above sub-pixel jitter and the
-/// one-or-two-pixel nudges a window can report while idle, so the gentle
-/// dispersal only fires on a real move.
-const MOVE_DISPERSE_THRESHOLD: i32 = 8;
-
-/// A private message the overlay windows have no reason to send; posted to the
-/// tray owner only as a wake-up. (Reserved for future use.)
-#[allow(dead_code)]
-const WM_APP_WAKE: u32 = WM_APP + 2;
 
 /// Shared control state reachable from the tray owner's window procedure.
 ///
@@ -152,14 +145,12 @@ fn create_overlays() -> Vec<HWND> {
 /// * Snowing -> pace frames with [`MsgWaitForMultipleObjects`], sleeping until
 ///   either a message arrives or the next frame is due.
 fn run_loop(overlays: &mut Vec<HWND>) {
+    let timer = FrameTimer::new();
     let mut last_frame = Instant::now();
     let mut next_frame = Instant::now();
     let mut last_scan = Instant::now() - RESCAN_INTERVAL; // force a scan on frame 1.
-    // Cached obstacle rects in virtual-desktop pixels, reused between scans.
-    let mut cached_rects: Vec<crate::geom::Rect> = Vec::new();
-    // Rects whose window moved on the most recent rescan (virtual-desktop
-    // pixels). Consumed once by the next frame's dispersal pass, then cleared.
-    let mut moved_rects: Vec<crate::geom::Rect> = Vec::new();
+    // Known top-level windows (virtual-desktop pixels), frontmost first.
+    let mut windows: Vec<(HWND, crate::geom::Rect)> = Vec::new();
 
     loop {
         if control(|c| c.quit) {
@@ -169,6 +160,13 @@ fn run_loop(overlays: &mut Vec<HWND>) {
         let running = control(|c| c.running);
 
         if !running {
+            // Hide every overlay: a layered window keeps showing its last frame,
+            // so without this the snow would freeze on screen. Idempotent, so
+            // overlays recreated by a display change while paused get hidden on
+            // the next pass.
+            for &hwnd in overlays.iter() {
+                overlay::set_visible(hwnd, false);
+            }
             // Fully idle: block until a message (tray interaction / display
             // change) wakes us. No rendering happens while paused.
             if !block_on_message() {
@@ -189,7 +187,7 @@ fn run_loop(overlays: &mut Vec<HWND>) {
         if now < next_frame {
             let wait = next_frame - now;
             // Wake on any input/message OR when the frame is due.
-            wait_for_message_or_timeout(wait);
+            timer.wait_for_message_or_timeout(wait);
         }
 
         // Pump all pending messages without blocking.
@@ -204,8 +202,7 @@ fn run_loop(overlays: &mut Vec<HWND>) {
         if drain_and_check_rebuild(overlays) {
             rebuild_overlays(overlays);
             last_scan = Instant::now() - RESCAN_INTERVAL;
-            cached_rects.clear();
-            moved_rects.clear();
+            windows.clear();
         }
 
         // Re-running check: the tray may have paused us while pumping.
@@ -217,38 +214,37 @@ fn run_loop(overlays: &mut Vec<HWND>) {
         let dt = (frame_now - last_frame).as_secs_f32().min(0.1);
         last_frame = frame_now;
 
-        // Throttled obstacle rescan (a few times per second), reusing the cache
-        // in between. On each scan, compare the fresh rects against the
-        // previous scan's cache to spot windows that were dragged, so the next
-        // frame can lightly disperse the snow resting on them (point 5).
+        // Full window scan a few times per second; otherwise just re-read the
+        // known windows' positions so dragged windows are tracked every frame.
         if frame_now - last_scan >= RESCAN_INTERVAL {
-            let fresh = windows_scan::enumerate_window_rects(overlays);
-            moved_rects =
-                crate::geom::moved_rects(&cached_rects, &fresh, MOVE_DISPERSE_THRESHOLD);
-            cached_rects = fresh;
+            windows = windows_scan::enumerate_windows(overlays);
             last_scan = frame_now;
+        } else {
+            windows_scan::refresh_windows(&mut windows);
         }
 
         // Current cursor position in virtual-desktop pixels.
         let cursor = current_cursor();
 
         // Advance + render each monitor's field. A monitor whose foreground
-        // window is maximized is paused individually (point 4): its field is
-        // not stepped and its overlay presents nothing, while other monitors
-        // keep animating.
+        // window is maximized or fullscreen is paused individually: its field
+        // is not stepped and its overlay is hidden, while other monitors keep
+        // animating. The overlay is shown again only after a fresh frame has
+        // been presented, so it never flashes stale snow.
         for &hwnd in overlays.iter() {
+            let monitor = unsafe { overlay::with_state(hwnd, |state| state.monitor) };
+            let Some(monitor) = monitor else { continue };
+            if windows_scan::monitor_is_covered(&monitor) {
+                overlay::set_visible(hwnd, false);
+                continue;
+            }
             unsafe {
                 overlay::with_state(hwnd, |state| {
-                    let paused = windows_scan::monitor_has_maximized_window(&state.monitor);
-                    advance_and_render(state, &cached_rects, &moved_rects, cursor, dt, paused);
+                    advance_and_render(state, &windows, cursor, dt);
                 });
             }
+            overlay::set_visible(hwnd, true);
         }
-
-        // The move-dispersal impulse is one-shot per scan; clear it so it is
-        // applied exactly once and not re-sprayed every frame until the next
-        // rescan.
-        moved_rects.clear();
 
         next_frame = frame_now + FRAME_BUDGET;
     }
@@ -256,47 +252,21 @@ fn run_loop(overlays: &mut Vec<HWND>) {
 
 /// Simulate one step for a single overlay and present it.
 ///
-/// `cached_rects` and `moved_rects` are both in virtual-desktop pixels and are
-/// mapped into this monitor's local space here. `moved_rects` lists the windows
-/// that shifted on the most recent rescan; each is dispersed once with a gentle
-/// strength so settled snow drifts loose when a window is dragged (point 5).
-///
-/// When `paused` is true the monitor's foreground window is maximized over it
-/// (point 4): the field is neither stepped nor dispersed and the overlay
-/// presents nothing, so that one display goes idle while the others keep
-/// snowing. The monitor resumes on the first frame `paused` is false again.
+/// `windows` is in virtual-desktop pixels, frontmost first, and is mapped into
+/// this monitor's local space here.
 fn advance_and_render(
     state: &mut overlay::WindowState,
-    cached_rects: &[crate::geom::Rect],
-    moved_rects: &[crate::geom::Rect],
+    windows: &[(HWND, crate::geom::Rect)],
     cursor: Option<POINT>,
     dt: f32,
-    paused: bool,
 ) {
-    // Per-monitor pause: a maximized window covers this display, so skip all
-    // simulation and presentation work for it. Returning early (rather than
-    // presenting a blank frame) leaves the last composited image in place while
-    // costing nothing, and the loop re-queries the maximized state next frame
-    // so resume latency is a single frame.
-    if paused {
-        return;
-    }
-
     let monitor = state.monitor;
 
-    // Map the cached virtual-desktop rects into this monitor's local space and
-    // feed them as obstacles (snow piles on window tops).
-    let local = windows_scan::rects_for_monitor(cached_rects, &monitor);
-    state.field.set_obstacles(local);
-
-    // Lightly disperse snow around any window that moved since the last scan,
-    // mapping each moved rect into this monitor's local space first.
-    if !moved_rects.is_empty() {
-        let strength = state.field.dispersal_strength();
-        for region in windows_scan::rects_for_monitor(moved_rects, &monitor) {
-            state.field.disperse_region(region, strength);
-        }
-    }
+    // Hand the field this monitor's windows. Each window's snow follows it;
+    // a resized, closed or minimized window shakes its snow off.
+    state
+        .field
+        .set_windows(&windows_scan::windows_for_monitor(windows, &monitor));
 
     // Convert the cursor into monitor-local coords and scatter nearby snow.
     if let Some(pt) = cursor {
@@ -414,15 +384,54 @@ fn block_on_message() -> bool {
     true
 }
 
-/// Sleep until either a window message arrives or `timeout` elapses, whichever
-/// comes first. This is the core idle mechanism while snowing: the thread is
-/// parked by the OS for the whole wait instead of spinning.
-fn wait_for_message_or_timeout(timeout: Duration) {
-    let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
-    unsafe {
-        // Returns when input is available or the timeout expires; we then pump
-        // whatever arrived via PeekMessage in `pump_messages`.
-        let _ = MsgWaitForMultipleObjects(None, false, ms, QS_ALLINPUT);
+/// Frame pacing timer.
+///
+/// A plain wait timeout is rounded up to the system timer tick (15.6 ms by
+/// default), so asking for the 16.7 ms left in a 60 FPS frame often sleeps
+/// 31 ms and the animation stutters between 60 and 30 FPS. A high-resolution
+/// waitable timer wakes on time without raising the system-wide timer
+/// resolution. On Windows versions without one, it falls back to the timeout.
+struct FrameTimer(Option<HANDLE>);
+
+impl FrameTimer {
+    fn new() -> Self {
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                PCWSTR::null(),
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        };
+        Self(timer.ok())
+    }
+
+    /// Sleep until either a window message arrives or `timeout` elapses,
+    /// whichever comes first. The thread is parked by the OS for the whole
+    /// wait instead of spinning; messages are then pumped by `pump_messages`.
+    fn wait_for_message_or_timeout(&self, timeout: Duration) {
+        unsafe {
+            if let Some(timer) = self.0 {
+                // Negative due time = relative, in 100 ns units.
+                let due = -((timeout.as_nanos() / 100).min(i64::MAX as u128) as i64);
+                if SetWaitableTimer(timer, &due, 0, None, None, false).is_ok() {
+                    let _ = MsgWaitForMultipleObjects(Some(&[timer]), false, INFINITE, QS_ALLINPUT);
+                    return;
+                }
+            }
+            let ms = timeout.as_millis().min(u32::MAX as u128) as u32;
+            let _ = MsgWaitForMultipleObjects(None, false, ms, QS_ALLINPUT);
+        }
+    }
+}
+
+impl Drop for FrameTimer {
+    fn drop(&mut self) {
+        if let Some(timer) = self.0 {
+            unsafe {
+                let _ = CloseHandle(timer);
+            }
+        }
     }
 }
 
@@ -483,7 +492,7 @@ fn create_owner_window() -> Result<HWND> {
 /// Window procedure for the hidden tray owner window.
 ///
 /// Handles the tray callback (open the popup menu), the menu `WM_COMMAND`s
-/// (toggle / quit), display changes, and destruction.
+/// (toggle / quit), and destruction.
 extern "system" fn owner_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     unsafe {
         match msg {
@@ -514,10 +523,6 @@ extern "system" fn owner_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                 }
                 LRESULT(0)
             }
-            // A display or DPI change on the owner: the overlays also receive
-            // these, but forwarding here ensures the loop wakes even if no
-            // overlay currently exists.
-            WM_DISPLAYCHANGE | WM_DPICHANGED => LRESULT(0),
             WM_DESTROY => {
                 PostQuitMessage(0);
                 LRESULT(0)

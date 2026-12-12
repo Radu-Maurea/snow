@@ -3,8 +3,8 @@
 An efficient Windows 11 desktop snow overlay written in Rust.
 
 `snow` paints falling snow over your desktop. Flakes drift down from the top of
-every display, settle on the tops of your open windows and on the desktop
-baseline, and scatter out of the way when you move the mouse through them. The
+every display, pass behind your open windows, gather on the windows' top edges
+and on the top of the taskbar, and scatter out of the way when you move the mouse through them. The
 overlay is transparent, click-through, and always on top, so your apps stay
 fully usable underneath. A system tray icon toggles the snow on and off or quits
 the app.
@@ -15,9 +15,13 @@ snowing and goes fully idle (near 0% CPU) when paused.
 ## Features
 
 - **Snow falls from the top** of each display and drifts with a gentle wind.
-- **Accumulates on window tops and the desktop baseline.** Open window
-  rectangles are treated as surfaces; snow piles up on the top edge of each
-  window and on the bottom of the screen where no window covers the column.
+- **Snow falls behind your windows.** Falling flakes are hidden wherever a
+  window covers them, so they disappear behind a window's top edge and come out
+  below it, coming to rest on the top edge of the taskbar (or the bottom of the
+  screen when the taskbar is elsewhere or auto-hidden).
+- **Snow gathers on top of windows.** A thin layer builds up on the visible
+  part of each window's top edge. Drag a window and its snow rides along;
+  resize, minimize or close it and the snow shakes off.
 - **Cursor scatters snow.** Moving the pointer deflects nearby falling flakes
   and knocks settled piles loose, so you can push the snow around.
 - **System tray toggle and quit.** A notification-area icon offers *Toggle
@@ -81,11 +85,14 @@ Keeping steady-state CPU low was a primary goal, addressed on four fronts:
 3. **Full idle when paused.** When the tray toggle turns snow off, nothing
    animates, so the loop blocks in `GetMessage` with no timeout. The process
    uses essentially 0% CPU until you interact with the tray again.
-4. **Throttled window rescans.** The top-level window rectangles used for
-   collision are re-enumerated only a few times per second (every ~300 ms), not
-   per frame. Between scans the cached rectangles are reused. Flake memory is
-   bounded too: settled snow is tracked as a per-column pile height (not per
-   flake) and melts slowly, so long-running memory and draw cost stay flat.
+4. **Cheap window tracking.** All top-level windows are enumerated only a few
+   times per second (every ~200 ms). Between scans, just the known windows'
+   positions are re-read each frame, so snow follows a dragged window smoothly.
+   Memory is bounded too: settled snow is tracked as a pile height per 8 px
+   column (not per flake), so long-running memory and draw cost stay flat.
+5. **Steady frame pacing.** Frames are timed with a high-resolution waitable
+   timer, so the animation holds 60 FPS instead of stuttering down to 30 FPS
+   on the default 15.6 ms Windows timer tick.
 
 ## Multi-monitor behavior
 

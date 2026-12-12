@@ -13,9 +13,6 @@
 //! The tray is entirely event-driven: it only does work when the user clicks
 //! it. The owner window is a normal hidden window (no timer, no painting), so
 //! it costs nothing while idle. All `unsafe` Win32 calls are localized here.
-//
-// Consumed by the app wiring in a later feature; unused until then.
-#![allow(dead_code)]
 
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -24,7 +21,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, SetForegroundWindow,
-    TrackPopupMenu, HMENU, IDI_APPLICATION, MF_BYCOMMAND, MF_CHECKED, MF_STRING, MF_UNCHECKED,
+    TrackPopupMenu, IDI_APPLICATION, MF_CHECKED, MF_STRING, MF_UNCHECKED,
     TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
 };
 
@@ -130,19 +127,6 @@ impl Tray {
 impl Drop for Tray {
     fn drop(&mut self) {
         self.remove();
-    }
-}
-
-/// Toggle a menu item's check state helper (used if the app keeps the menu
-/// around). Checks or unchecks [`CMD_TOGGLE`] on `menu` based on `running`.
-pub fn set_toggle_checked(menu: HMENU, running: bool) {
-    unsafe {
-        let flag = if running { MF_CHECKED } else { MF_UNCHECKED };
-        let _ = windows::Win32::UI::WindowsAndMessaging::CheckMenuItem(
-            menu,
-            CMD_TOGGLE,
-            (MF_BYCOMMAND | flag).0,
-        );
     }
 }
 

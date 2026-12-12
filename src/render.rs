@@ -5,7 +5,7 @@
 //! A layered window with per-pixel alpha is the simplest correct way to show
 //! true transparency with soft, anti-aliased flakes while staying
 //! click-through. This renderer owns a top-down 32-bit BGRA DIB section and,
-//! each frame, clears it fully transparent, rasterizes the simulation's
+//! each frame, clears last frame's drawing back to transparent, rasterizes the simulation's
 //! [`Renderable`] items into it with **premultiplied** alpha, and blits the
 //! whole buffer to the overlay window with [`UpdateLayeredWindow`] (passing
 //! `ULW_ALPHA` and an `AC_SRC_ALPHA` blend). The compositor then alpha-blends
@@ -21,16 +21,14 @@
 //!
 //! # Efficiency
 //!
-//! The DIB is allocated once per size and reused every frame; only the dirty
-//! clear + a bounded number of flake/pile spans are touched per frame. On
+//! The DIB is allocated once per size and reused every frame. Each frame records
+//! the box every flake and pile touched, and the next frame clears only those
+//! boxes instead of the whole screen-sized buffer. On
 //! resize the old DIB is released and a new one created. The software
 //! rasterizer is intentionally simple (a soft radial falloff per flake) so CPU
 //! stays low for a few hundred flakes. All `unsafe` GDI calls are localized in
 //! this module behind the [`Renderer`] methods, which recreate their resources
 //! on failure (the analogue of device-lost recovery for this backend).
-//
-// Consumed by the overlay/app wiring in a later feature; unused until then.
-#![allow(dead_code)]
 
 use windows::core::Result;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
@@ -41,6 +39,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
+use crate::geom::Rect;
 use crate::sim::{Renderable, SnowField};
 
 /// One premultiplied BGRA pixel in the DIB (little-endian byte order: blue,
@@ -71,6 +70,24 @@ pub struct Renderer {
     /// Direct pointer to the DIB pixels (top-down BGRA). Valid for
     /// `width * height` entries while `bitmap` lives.
     pixels: *mut Bgra,
+    /// Boxes drawn into during the last frame; `begin_frame` clears only these.
+    drawn: Vec<PixelBox>,
+    /// Set when the surface is new, so the next `begin_frame` clears all of it.
+    needs_full_clear: bool,
+    /// The field's window rectangles for this frame, frontmost first.
+    windows: Vec<Rect>,
+    /// The windows in front of the item being drawn that overlap it. Reused
+    /// between items to avoid allocating per flake.
+    clip: Vec<Rect>,
+}
+
+/// A pixel box `[x0, x1) x [y0, y1)`, not yet clipped to the buffer.
+#[derive(Clone, Copy)]
+struct PixelBox {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
 }
 
 impl Renderer {
@@ -86,6 +103,10 @@ impl Renderer {
             bitmap,
             old_bitmap,
             pixels,
+            drawn: Vec::new(),
+            needs_full_clear: true,
+            windows: Vec::new(),
+            clip: Vec::new(),
         })
     }
 
@@ -153,6 +174,7 @@ impl Renderer {
         self.pixels = pixels;
         self.width = width;
         self.height = height;
+        self.needs_full_clear = true;
         Ok(())
     }
 
@@ -171,16 +193,42 @@ impl Renderer {
         unsafe { std::slice::from_raw_parts_mut(self.pixels, self.pixel_count()) }
     }
 
-    /// Clear the whole buffer to fully transparent black. Start of a frame.
+    /// Clear last frame's drawing back to fully transparent. Start of a frame.
+    ///
+    /// Only the boxes recorded by the previous [`draw`](Self::draw) are
+    /// cleared, which is a small fraction of the screen for sparse snow.
     pub fn begin_frame(&mut self) {
-        for px in self.buffer() {
-            *px = Bgra {
-                b: 0,
-                g: 0,
-                r: 0,
-                a: 0,
-            };
+        const CLEAR: Bgra = Bgra {
+            b: 0,
+            g: 0,
+            r: 0,
+            a: 0,
+        };
+        let (width, height) = (self.width.max(1), self.height.max(1));
+        let full = std::mem::take(&mut self.needs_full_clear);
+        let drawn = std::mem::take(&mut self.drawn);
+        let buf = self.buffer();
+        if buf.is_empty() {
+            return;
         }
+        if full {
+            buf.fill(CLEAR);
+        } else {
+            for b in &drawn {
+                let (x0, x1) = (b.x0.clamp(0, width), b.x1.clamp(0, width));
+                let (y0, y1) = (b.y0.clamp(0, height), b.y1.clamp(0, height));
+                if x0 >= x1 {
+                    continue;
+                }
+                for y in y0..y1 {
+                    let row = (y * width) as usize;
+                    buf[row + x0 as usize..row + x1 as usize].fill(CLEAR);
+                }
+            }
+        }
+        // Reuse the allocation for this frame's boxes.
+        self.drawn = drawn;
+        self.drawn.clear();
     }
 
     /// Rasterize every renderable item in `field` into the buffer.
@@ -198,10 +246,21 @@ impl Renderer {
         let buf = unsafe {
             std::slice::from_raw_parts_mut(self.pixels, (width as usize) * (height as usize))
         };
+        self.windows.clear();
+        self.windows.extend(field.window_rects());
+        let all = self.windows.len();
         for item in field.renderables() {
             match item {
                 Renderable::Flake { pos, radius } => {
-                    draw_flake(buf, width, height, pos.x, pos.y, radius);
+                    let r = radius.max(0.5);
+                    select_clip(
+                        &mut self.clip,
+                        &self.windows[..all],
+                        (pos.x - r, pos.y - r, pos.x + r + 1.0, pos.y + r + 1.0),
+                    );
+                    self.drawn.push(draw_flake(
+                        buf, width, height, &self.clip, pos.x, pos.y, radius,
+                    ));
                 }
                 Renderable::Pile {
                     left,
@@ -210,18 +269,26 @@ impl Renderer {
                     base_y,
                     left_top_y,
                     right_top_y,
+                    behind,
                 } => {
-                    draw_pile(
+                    let crest = top_y.min(left_top_y).min(right_top_y) - PILE_UNEVENNESS_PX - 1.0;
+                    select_clip(
+                        &mut self.clip,
+                        &self.windows[..behind.min(all)],
+                        (left, crest, right, base_y + 1.0),
+                    );
+                    self.drawn.extend(draw_pile(
                         buf,
                         width,
                         height,
+                        &self.clip,
                         left,
                         right,
                         top_y,
                         base_y,
                         left_top_y,
                         right_top_y,
-                    );
+                    ));
                 }
             }
         }
@@ -251,6 +318,7 @@ impl Renderer {
                 self.bitmap = bitmap;
                 self.old_bitmap = old_bitmap;
                 self.pixels = pixels;
+                self.needs_full_clear = true;
             }
             return Err(e);
         }
@@ -308,8 +376,23 @@ impl Drop for Renderer {
 /// entries (laid out row-major, top-down). Bounds are checked against
 /// `width`/`height`; the slice is never re-derived per call.
 #[inline]
-fn blend_white(buf: &mut [Bgra], width: i32, height: i32, x: i32, y: i32, alpha: f32) {
+fn blend_white(
+    buf: &mut [Bgra],
+    width: i32,
+    height: i32,
+    clip: &[Rect],
+    x: i32,
+    y: i32,
+    alpha: f32,
+) {
     if x < 0 || y < 0 || x >= width || y >= height {
+        return;
+    }
+    // Hidden behind a window in front of this item.
+    if clip
+        .iter()
+        .any(|r| r.contains(x as f32 + 0.5, y as f32 + 0.5))
+    {
         return;
     }
     let a = alpha.clamp(0.0, 1.0);
@@ -336,7 +419,15 @@ fn blend_white(buf: &mut [Bgra], width: i32, height: i32, x: i32, y: i32, alpha:
 
 /// Draw a soft white flake into `buf`: a filled circle with a radial alpha
 /// falloff so edges are anti-aliased rather than hard.
-fn draw_flake(buf: &mut [Bgra], width: i32, height: i32, cx: f32, cy: f32, radius: f32) {
+fn draw_flake(
+    buf: &mut [Bgra],
+    width: i32,
+    height: i32,
+    clip: &[Rect],
+    cx: f32,
+    cy: f32,
+    radius: f32,
+) -> PixelBox {
     let r = radius.max(0.5);
     let min_x = (cx - r).floor() as i32;
     let max_x = (cx + r).ceil() as i32;
@@ -351,9 +442,15 @@ fn draw_flake(buf: &mut [Bgra], width: i32, height: i32, cx: f32, cy: f32, radiu
             if d2 <= r2 {
                 // Soft falloff: opaque core fading to zero at the rim.
                 let a = 1.0 - (d2 / r2).sqrt();
-                blend_white(buf, width, height, x, y, a * 0.9);
+                blend_white(buf, width, height, clip, x, y, a * 0.9);
             }
         }
+    }
+    PixelBox {
+        x0: min_x,
+        y0: min_y,
+        x1: max_x + 1,
+        y1: max_y + 1,
     }
 }
 
@@ -393,24 +490,27 @@ fn draw_pile(
     buf: &mut [Bgra],
     width: i32,
     height: i32,
+    clip: &[Rect],
     left: f32,
     right: f32,
     top_y: f32,
     base_y: f32,
     left_top_y: f32,
     right_top_y: f32,
-) {
+) -> Option<PixelBox> {
     let x0 = left.floor() as i32;
     let x1 = right.ceil() as i32;
     if x1 <= x0 {
-        return;
+        return None;
     }
     // Bucket centre and the two neighbour centres (one bucket width away).
     let bucket_w = right - left;
     if bucket_w <= 0.0 {
-        return;
+        return None;
     }
     let center = (left + right) * 0.5;
+    let y_end = base_y.ceil() as i32;
+    let mut min_row = y_end;
 
     for x in x0..x1 {
         let px = x as f32 + 0.5;
@@ -440,16 +540,29 @@ fn draw_pile(
         // Anti-aliased top: the row the sub-pixel surface falls inside gets
         // coverage equal to the fraction of that pixel below the surface line.
         let top_row = surface.floor() as i32;
+        min_row = min_row.min(top_row);
         let coverage = 1.0 - (surface - surface.floor());
-        blend_white(buf, width, height, x, top_row, coverage * PILE_BODY_ALPHA);
+        blend_white(buf, width, height, clip, x, top_row, coverage * PILE_BODY_ALPHA);
 
         // Solid near-opaque body from the next row down to the base.
-        let y_start = top_row + 1;
-        let y_end = base_y.ceil() as i32;
-        for y in y_start..y_end {
-            blend_white(buf, width, height, x, y, PILE_BODY_ALPHA);
+        for y in top_row + 1..y_end {
+            blend_white(buf, width, height, clip, x, y, PILE_BODY_ALPHA);
         }
     }
+    (min_row < y_end).then_some(PixelBox {
+        x0,
+        y0: min_row,
+        x1,
+        y1: y_end,
+    })
+}
+
+/// Fill `out` with the windows from `front` that overlap the box
+/// `(x0, y0, x1, y1)`. Only those can hide any pixel of the item being drawn,
+/// so the per-pixel test stays short.
+fn select_clip(out: &mut Vec<Rect>, front: &[Rect], (x0, y0, x1, y1): (f32, f32, f32, f32)) {
+    out.clear();
+    out.extend(front.iter().filter(|r| r.overlaps(x0, y0, x1, y1)));
 }
 
 /// Linear interpolation between `a` and `b` by fraction `t`.

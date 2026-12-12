@@ -1,27 +1,24 @@
-//! Top-level window enumeration for snow collision (Win32).
+//! Top-level window enumeration (Win32).
 //!
-//! [`enumerate_window_rects`] walks every top-level window with
-//! [`EnumWindows`] and keeps only the ones a user would actually see snow pile
-//! on: visible, non-minimized, non-cloaked, real application windows. For each
-//! kept window it uses the DWM extended frame bounds
-//! ([`DWMWA_EXTENDED_FRAME_BOUNDS`]) for an accurate visible rectangle, falling
-//! back to [`GetWindowRect`] if DWM has no answer. The overlay's own windows
-//! are excluded by passing their `HWND`s to [`enumerate_window_rects`].
+//! [`enumerate_windows`] walks every top-level window with [`EnumWindows`] and
+//! keeps only real application windows: visible, non-minimized, non-cloaked,
+//! not tool windows and not the desktop. For each it uses the DWM extended
+//! frame bounds ([`DWMWA_EXTENDED_FRAME_BOUNDS`]) for an accurate visible
+//! rectangle, falling back to [`GetWindowRect`]. The overlay's own windows are
+//! excluded by passing their `HWND`s in. [`refresh_windows`] cheaply re-reads
+//! the rectangles of already-known windows between full scans.
 //!
-//! The returned rectangles are in **virtual-desktop physical pixels**.
-//! [`rects_for_monitor`] maps and clips them into a monitor's local coordinate
-//! space (subtracting the monitor origin and clipping to its bounds) so the
-//! platform-independent simulation receives monitor-local obstacle rectangles.
+//! Rectangles are in **virtual-desktop physical pixels**, in z-order (frontmost
+//! first). [`windows_for_monitor`] maps them into a monitor's local coordinate
+//! space for the platform-independent simulation.
 //!
 //! # Efficiency
 //!
 //! Enumeration allocates a small `Vec` and performs a handful of cheap Win32
-//! queries per window. The overlay layer calls it only a few times per second
-//! (not per frame), so moving/closing windows are picked up promptly without
-//! burning CPU. All `unsafe` calls are localized here.
-//
-// Consumed by the app wiring in a later feature; unused until then.
-#![allow(dead_code)]
+//! queries per window. The app runs it a few times per second and, in between,
+//! [`refresh_windows`] re-reads only the known windows each frame, so a dragged
+//! window is tracked smoothly without a full scan per frame. All `unsafe` calls
+//! are localized here.
 
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{
@@ -29,13 +26,14 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
+    EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect,
     IsIconic, IsWindowVisible, IsZoomed, GWL_EXSTYLE, SW_SHOWMAXIMIZED, WINDOWPLACEMENT,
     WS_EX_TOOLWINDOW,
 };
 
 use crate::geom::Rect;
 use crate::monitor::MonitorInfo;
+use crate::sim::Window;
 
 /// Convert a Win32 [`RECT`] to a platform-independent [`geom::Rect`].
 fn rect_from_win(r: RECT) -> Rect {
@@ -46,7 +44,7 @@ fn rect_from_win(r: RECT) -> Rect {
 /// skip and the rectangles gathered so far.
 struct ScanState {
     skip: Vec<HWND>,
-    rects: Vec<Rect>,
+    windows: Vec<(HWND, Rect)>,
 }
 
 /// Read a window's visible rectangle, preferring the DWM extended frame bounds
@@ -99,8 +97,20 @@ unsafe fn is_cloaked(hwnd: HWND) -> bool {
 /// # Safety
 ///
 /// `lparam` must point to a live [`ScanState`]; guaranteed by the single caller
-/// [`enumerate_window_rects`], whose stack value outlives the synchronous
+/// [`enumerate_windows`], whose stack value outlives the synchronous
 /// `EnumWindows` call.
+/// Whether `hwnd` is one of the shell's desktop windows (`Progman`, which hosts
+/// the icons, or a `WorkerW` behind it). Both cover the full monitor.
+unsafe fn is_desktop_window(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 16];
+    let len = GetClassNameW(hwnd, &mut buf);
+    if len <= 0 {
+        return false;
+    }
+    let class = String::from_utf16_lossy(&buf[..len as usize]);
+    class == "Progman" || class == "WorkerW"
+}
+
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let state = &mut *(lparam.0 as *mut ScanState);
 
@@ -125,23 +135,30 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         return TRUE;
     }
 
+    // Skip the desktop itself: its windows span the whole monitor, so treating
+    // them as a surface would put a "window top" at the top of the screen.
+    if is_desktop_window(hwnd) {
+        return TRUE;
+    }
+
     if let Some(rect) = visible_rect(hwnd) {
         // Ignore degenerate/zero-area windows.
         if rect.right > rect.left && rect.bottom > rect.top {
-            state.rects.push(rect_from_win(rect));
+            state.windows.push((hwnd, rect_from_win(rect)));
         }
     }
 
     TRUE
 }
 
-/// Enumerate the visible rectangles of all top-level application windows in
-/// virtual-desktop physical pixels, skipping the overlay's own windows in
-/// `skip`.
-pub fn enumerate_window_rects(skip: &[HWND]) -> Vec<Rect> {
+/// Enumerate all visible top-level application windows with their rectangles
+/// in virtual-desktop physical pixels, skipping the overlay's own windows in
+/// `skip`. The list is in z-order, frontmost first (the order `EnumWindows`
+/// reports).
+pub fn enumerate_windows(skip: &[HWND]) -> Vec<(HWND, Rect)> {
     let mut state = ScanState {
         skip: skip.to_vec(),
-        rects: Vec::new(),
+        windows: Vec::new(),
     };
     unsafe {
         let _ = EnumWindows(
@@ -149,45 +166,52 @@ pub fn enumerate_window_rects(skip: &[HWND]) -> Vec<Rect> {
             LPARAM(&mut state as *mut ScanState as isize),
         );
     }
-    state.rects
+    state.windows
 }
 
-/// Map and clip virtual-desktop `rects` into `monitor`'s local coordinate space.
-///
-/// Each rectangle is translated by subtracting the monitor origin and clipped
-/// to the monitor's `[0, width) x [0, height)` extent. Rectangles that do not
-/// intersect the monitor are dropped, so the simulation only ever sees
-/// obstacles relevant to its own display.
-pub fn rects_for_monitor(rects: &[Rect], monitor: &MonitorInfo) -> Vec<Rect> {
-    let ox = monitor.bounds.left;
-    let oy = monitor.bounds.top;
-    let w = monitor.width();
-    let h = monitor.height();
-
-    let mut out = Vec::with_capacity(rects.len());
-    for r in rects {
-        // Translate into monitor-local space.
-        let left = r.left - ox;
-        let top = r.top - oy;
-        let right = r.right - ox;
-        let bottom = r.bottom - oy;
-
-        // Clip to the monitor extent.
-        let cl = left.max(0);
-        let ct = top.max(0);
-        let cr = right.min(w);
-        let cb = bottom.min(h);
-
-        // Keep only rectangles with positive area after clipping.
-        if cr > cl && cb > ct {
-            out.push(Rect::new(cl, ct, cr, cb));
+/// Re-read the rectangle of every window in `windows`, dropping any that have
+/// since been closed, hidden, minimized or cloaked. Much cheaper than a full
+/// [`enumerate_windows`], so it runs every frame and keeps snow in step with a
+/// window being dragged. It does not discover new windows or z-order changes;
+/// the periodic full scan does.
+pub fn refresh_windows(windows: &mut Vec<(HWND, Rect)>) {
+    windows.retain_mut(|(hwnd, rect)| unsafe {
+        if !IsWindowVisible(*hwnd).as_bool() || IsIconic(*hwnd).as_bool() || is_cloaked(*hwnd) {
+            return false;
         }
-    }
-    out
+        match visible_rect(*hwnd) {
+            Some(r) if r.right > r.left && r.bottom > r.top => {
+                *rect = rect_from_win(r);
+                true
+            }
+            _ => false,
+        }
+    });
 }
 
-/// Report whether `monitor` currently has a **maximized** foreground window
-/// covering it, which is the app's cue to pause snow on that one monitor.
+/// The windows that overlap `monitor`, translated into its local coordinate
+/// space, in the same front-to-back order. Rectangles are not clipped to the
+/// monitor, so a window dragged partly off-screen keeps its real size (and its
+/// snow).
+pub fn windows_for_monitor(windows: &[(HWND, Rect)], monitor: &MonitorInfo) -> Vec<Window> {
+    let (ox, oy) = (monitor.bounds.left, monitor.bounds.top);
+    let (w, h) = (monitor.width(), monitor.height());
+    windows
+        .iter()
+        .map(|(hwnd, r)| Window {
+            id: hwnd.0 as usize as u64,
+            rect: Rect::new(r.left - ox, r.top - oy, r.right - ox, r.bottom - oy),
+        })
+        .filter(|win| {
+            let r = win.rect;
+            r.right > 0 && r.left < w && r.bottom > 0 && r.top < h
+        })
+        .collect()
+}
+
+/// Report whether `monitor` currently has a **maximized or fullscreen**
+/// foreground window covering it, which is the app's cue to pause snow on that
+/// one monitor.
 ///
 /// The check is deliberately scoped to a single monitor and kept to a couple of
 /// cheap Win32 queries so it can run per frame:
@@ -198,12 +222,15 @@ pub fn rects_for_monitor(rects: &[Rect], monitor: &MonitorInfo) -> Vec<Rect> {
 ///    display that window sits on; it must equal `monitor.handle`, otherwise
 ///    the foreground window belongs to a different monitor and this one keeps
 ///    snowing.
-/// 3. The window counts as maximized when either [`IsZoomed`] is true or
-///    [`GetWindowPlacement`] reports `showCmd == SW_SHOWMAXIMIZED`. Checking
-///    both is robust across windows that report one but not the other.
+/// 3. The window counts when [`IsZoomed`] is true, when [`GetWindowPlacement`]
+///    reports `showCmd == SW_SHOWMAXIMIZED`, or when its rectangle covers the
+///    whole monitor. The last case catches borderless fullscreen games and
+///    video players, which are not "maximized" as far as Windows is concerned.
+///    The desktop's own full-monitor windows are excluded, so clicking the
+///    desktop does not pause the snow.
 ///
-/// Because the decision rides on the current foreground window, un-maximizing
-/// or focusing a non-maximized window flips the result on the very next frame,
+/// Because the decision rides on the current foreground window, restoring or
+/// focusing a smaller window flips the result on the very next frame,
 /// so a paused monitor resumes promptly without any extra bookkeeping.
 ///
 /// # Safety
@@ -211,10 +238,10 @@ pub fn rects_for_monitor(rects: &[Rect], monitor: &MonitorInfo) -> Vec<Rect> {
 /// All `unsafe` Win32 calls are localized here behind this safe wrapper. The
 /// handles are obtained from Win32 itself within the call, so no invalid handle
 /// is ever dereferenced.
-pub fn monitor_has_maximized_window(monitor: &MonitorInfo) -> bool {
+pub fn monitor_is_covered(monitor: &MonitorInfo) -> bool {
     unsafe {
         let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
+        if hwnd.0.is_null() || is_desktop_window(hwnd) {
             return false;
         }
 
@@ -234,8 +261,20 @@ pub fn monitor_has_maximized_window(monitor: &MonitorInfo) -> bool {
             length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
         };
-        if GetWindowPlacement(hwnd, &mut placement).is_ok() {
-            return placement.showCmd == SW_SHOWMAXIMIZED.0 as u32;
+        if GetWindowPlacement(hwnd, &mut placement).is_ok()
+            && placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
+        {
+            return true;
+        }
+
+        // ...or it is a borderless window filling the whole monitor.
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            let b = monitor.bounds;
+            return rect.left <= b.left
+                && rect.top <= b.top
+                && rect.right >= b.right
+                && rect.bottom >= b.bottom;
         }
 
         false

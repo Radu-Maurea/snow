@@ -35,7 +35,6 @@ mod windows_scan;
 fn main() {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
     use windows::Win32::UI::HiDpi::{
         SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
     };
@@ -46,11 +45,6 @@ fn main() {
         // monitor bounds and overlay sizes are reported in true physical
         // pixels and WM_DPICHANGED is delivered on moves between displays.
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-
-        // Initialize COM for the process (harmless for the GDI renderer, and
-        // required if a Direct2D/DirectComposition backend is swapped in).
-        // Ignore RPC_E_CHANGED_MODE / S_FALSE: already-initialized is fine.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
 
     if let Err(e) = app::run() {
