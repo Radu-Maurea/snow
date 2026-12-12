@@ -59,11 +59,17 @@ const FRAME_BUDGET: Duration = Duration::from_nanos(1_000_000_000 / TARGET_FPS a
 const RESCAN_INTERVAL: Duration = Duration::from_millis(300);
 
 /// Cursor influence radius in pixels: snow within this distance of the pointer
-/// is scattered.
-const CURSOR_RADIUS: f32 = 70.0;
+/// is scattered. Kept small so the pointer only disturbs snow it is actually
+/// near (you have to be close to a pile to disperse it), rather than flinging
+/// snow loose merely from passing near the bar it sits on.
+const CURSOR_RADIUS: f32 = 35.0;
 
 /// Outward push strength applied to scattered snow (pixels/second at center).
-const CURSOR_STRENGTH: f32 = 220.0;
+/// Gentle on purpose: the cursor should nudge nearby snow into a soft local
+/// disperse, not launch it across the screen. Paired with the gravity in
+/// `sim::step`, which now arcs any upward-pushed flake back down instead of
+/// letting it rise forever.
+const CURSOR_STRENGTH: f32 = 75.0;
 
 /// Minimum shift (Manhattan distance of a window's top-left corner, in
 /// virtual-desktop pixels) between two rescans for the move to count as a drag

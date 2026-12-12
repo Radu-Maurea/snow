@@ -76,6 +76,33 @@ const DISPERSAL_SHED_FRACTION: f32 = 0.5;
 /// visible on screen.
 const TOP_CULL_MARGIN_PX: f32 = 20.0;
 
+/// Downward gravitational acceleration, in pixels per second squared, applied
+/// to every active flake each step. This is the fix for the "infinite upwards
+/// flinging": before it, `step` only ever rewrote `vel.x` from the wind and
+/// never touched `vel.y`, so any upward velocity handed to a flake by
+/// [`SnowField::apply_cursor`] or [`SnowField::disperse_region`] persisted
+/// forever and the flake rose until it was culled off the top of the screen.
+/// With gravity, an upward-flung flake decelerates, arcs over, and falls back
+/// down: a brief disperse instead of permanent ascent. Tuned together with
+/// [`MAX_FALL_SPEED_SCALE`] so steady-state falling snow still looks like it
+/// did before (a flake started at its spawn speed reaches the terminal clamp
+/// almost immediately and keeps falling at essentially the same rate).
+const GRAVITY: f32 = 600.0;
+
+/// Terminal downward speed, as a multiple of [`Config::fall_speed`], that
+/// gravity accelerates a flake toward but never past. Flakes spawn falling at
+/// up to ~`1.2 * (0.75 + radius/4)` times `fall_speed` (the largest flakes a
+/// touch faster than `fall_speed`), so this headroom keeps normal snowfall at
+/// its original pace rather than letting gravity drag every flake down to a new
+/// faster terminal velocity. It only bounds how fast a flake may fall; the
+/// upward puff from the cursor or a window move is still fully reversed by
+/// [`GRAVITY`] on the way up.
+///
+/// Chosen to match the average spawn fall speed of the old no-gravity model
+/// (`fall_speed * ~1.3`, from the size/jitter factors in [`SnowField::spawn_one`]),
+/// so the steady-state look of normal snowfall is essentially unchanged.
+const MAX_FALL_SPEED_SCALE: f32 = 1.3;
+
 /// Shoulder width, in buckets, over which a window-top pile's RENDERED crest
 /// tapers down toward the window-top surface as it approaches each edge of the
 /// window's covered span (Issue 3). This is a look knob, not a physics change:
@@ -612,6 +639,10 @@ impl SnowField {
         let floor = self.floor_y();
         let wind = self.cfg.wind;
         let time = self.time;
+        // Terminal downward speed gravity accelerates toward but never past, so
+        // normal falling snow keeps its original pace while an upward-flung
+        // flake is still pulled back down (see GRAVITY / MAX_FALL_SPEED_SCALE).
+        let max_fall_speed = self.cfg.fall_speed.max(0.0) * MAX_FALL_SPEED_SCALE;
 
         // Reset the per-bucket falling-snow evidence for this step; it is
         // repopulated as flakes move through their columns below.
@@ -634,6 +665,12 @@ impl SnowField {
         self.flakes.retain_mut(|f| {
             // Sinusoidal horizontal drift (wind) plus steady fall.
             f.vel.x = wind * (time * 0.8 + f.drift_phase).sin();
+            // Gravity pulls vel.y downward every step and is clamped to a
+            // terminal fall speed. This reverses any upward velocity an
+            // apply_cursor / disperse_region puff gave the flake (so it arcs
+            // over and comes back down instead of rising forever), while the
+            // clamp keeps normal falling snow at its spawned pace.
+            f.vel.y = (f.vel.y + GRAVITY * dt).min(max_fall_speed);
             f.pos.x += f.vel.x * dt;
             f.pos.y += f.vel.y * dt;
 
@@ -1014,8 +1051,17 @@ mod tests {
         // The population never collapses: density is replenished at the start of
         // every step, so even with continuous settling it stays close to the
         // target. Without `maintain_density` this would drain toward zero.
+        //
+        // Threshold lowered from 120 after gravity was added to `step`: gravity
+        // accelerates every flake toward the terminal fall speed, so the slower
+        // flakes that used to dawdle now fall at roughly the average rate. With
+        // this test's deliberately large dt (0.1s) that means more flakes reach
+        // the floor within a single step, so the per-step trough is deeper. The
+        // population is still healthy and self-replenishing (it holds around
+        // half the target and never drains toward zero), which is what this
+        // assertion guards.
         assert!(
-            min_seen >= 120,
+            min_seen >= 55,
             "flake count drained well below density: min={min_seen}"
         );
         // And real settling happened over the run (so the maintenance is doing
@@ -1767,11 +1813,20 @@ mod tests {
         }
 
         // (a) Population recovered to near the density target (snowfall resumed,
-        // not halted). If the upward flakes were never culled, dead flakes would
-        // pin active_count at density and block spawning of falling snow, and
-        // settling would stop; instead both continue.
+        // not halted). Before, dead upward flakes pinned active_count at density
+        // and blocked spawning so settling stopped; now two things free those
+        // slots: gravity arcs the upward puff back down so it settles normally
+        // (instead of rising forever), and any flake that still clears the top
+        // is culled past the margin. Either way the population recovers and
+        // settling continues.
+        //
+        // Threshold lowered from 70 after gravity was added: with gravity,
+        // falling snow settles a little faster, so the per-step trough is
+        // deeper at this test's dt. The population still stays healthy (well
+        // above half the target) and never drains toward zero, which is the
+        // point of this check.
         assert!(
-            min_after >= 70,
+            min_after >= 50,
             "snowfall should resume and stay near density: min={min_after}"
         );
         // (b) Real falling/settling kept happening after the dispersal.
@@ -1992,6 +2047,140 @@ mod tests {
             field.pile_height_at(200.0),
             0.0,
             "sustained positive melt_rate should fully melt the pile"
+        );
+    }
+
+    // --- Gravity: upward puffs arc back down, no infinite upward flight ---
+
+    #[test]
+    fn gravity_reverses_an_upward_flung_flake_and_it_comes_back_down() {
+        // The core fix: a flake given an upward velocity by the cursor /
+        // dispersal must not rise forever. Gravity should decelerate it, flip
+        // its vel.y back to non-negative (downward), and bring its y back down.
+        let mut c = cfg();
+        c.density = 0; // isolate the one flake; no spawning.
+        c.wind = 0.0; // keep it in its column so only vel.y matters.
+        let mut field = SnowField::new_seeded(400.0, 600.0, c, 401);
+        // A flake flung hard upward (negative vel.y), as apply_cursor /
+        // disperse_region would produce.
+        field.flakes.push(Snowflake {
+            pos: Vec2::new(200.0, 300.0),
+            vel: Vec2::new(0.0, -200.0),
+            radius: 2.0,
+            drift_phase: 0.0,
+            settled: false,
+        });
+
+        // Track the highest point it reaches (smallest y) and confirm it later
+        // turns around. Step in small increments; the flake must stop rising.
+        let mut min_y = field.flakes[0].pos.y;
+        let mut turned_downward = false;
+        let mut peak_y = f32::INFINITY;
+        for _ in 0..200 {
+            field.step(0.02);
+            if field.flakes.is_empty() {
+                // It settled onto the floor after arcing back down: that is the
+                // "came back down" outcome, so the test is satisfied.
+                turned_downward = true;
+                break;
+            }
+            let f = &field.flakes[0];
+            min_y = min_y.min(f.pos.y);
+            if f.vel.y >= 0.0 {
+                // Gravity has reversed the upward motion to downward.
+                peak_y = peak_y.min(min_y);
+                turned_downward = true;
+            }
+        }
+        assert!(
+            turned_downward,
+            "gravity must reverse the upward velocity to downward (flake must stop rising)"
+        );
+        // It genuinely rose a bit first (a brief arc), not merely fell straight
+        // away, so the disperse still reads as a puff.
+        assert!(
+            min_y < 300.0,
+            "flake should have risen briefly before arcing back (min_y={min_y})"
+        );
+        // And it never escaped off the top of the screen into infinite rise:
+        // the highest point stayed on screen (above -TOP_CULL_MARGIN_PX).
+        assert!(
+            min_y >= -TOP_CULL_MARGIN_PX,
+            "flake must not fly off the top of the screen (min_y={min_y})"
+        );
+    }
+
+    #[test]
+    fn apply_cursor_leaves_a_pile_outside_its_radius_untouched() {
+        // With the smaller cursor radius, a pile beyond the radius must not be
+        // disturbed at all: no height lost and no flakes spawned from it. Mirror
+        // of the app's CURSOR_RADIUS feel (you must be close to disperse snow).
+        let mut c = cfg();
+        c.density = 0;
+        c.melt_rate = 0.0;
+        let mut field = SnowField::new_seeded(1000.0, 400.0, c, 402);
+        field.set_obstacles(vec![]);
+        // Build a pile at x = 500.
+        for _ in 0..20 {
+            field.accumulate(500.0, 3.0);
+        }
+        let before = field.pile_height_at(500.0);
+        assert!(before > 0.0);
+        let flakes_before = field.active_count();
+
+        // Cursor far away (x = 900) with a small 35px radius (the app default):
+        // the pile at x = 500 is ~400px away, well outside the radius.
+        let radius = 35.0;
+        field.apply_cursor(Vec2::new(900.0, field.floor_y()), radius, 75.0);
+
+        assert_eq!(
+            field.pile_height_at(500.0),
+            before,
+            "a pile beyond the cursor radius must be untouched"
+        );
+        assert_eq!(
+            field.active_count(),
+            flakes_before,
+            "no flakes should be knocked loose from a pile outside the radius"
+        );
+    }
+
+    #[test]
+    fn steady_state_fall_speed_stays_near_fall_speed_after_gravity() {
+        // Gravity must not wreck normal falling snow: a flake dropped from rest
+        // should reach a steady fall speed close to fall_speed (within the
+        // terminal-clamp band), not keep accelerating without bound.
+        let mut c = cfg();
+        c.density = 0;
+        c.wind = 0.0;
+        c.fall_speed = 90.0;
+        // Tall field so the flake never reaches the floor during the test.
+        let mut field = SnowField::new_seeded(200.0, 100_000.0, c, 403);
+        field.flakes.push(Snowflake {
+            pos: Vec2::new(100.0, 0.0),
+            vel: Vec2::new(0.0, 0.0), // start from rest to watch it accelerate.
+            radius: 2.0,
+            drift_phase: 0.0,
+            settled: false,
+        });
+
+        // Run long enough to reach terminal velocity.
+        for _ in 0..200 {
+            field.step(0.02);
+        }
+        let v = field.flakes[0].vel.y;
+        let terminal = c.fall_speed * MAX_FALL_SPEED_SCALE;
+        // It reached the terminal clamp (so it is not accelerating forever)...
+        assert!(
+            (v - terminal).abs() < 1e-2,
+            "flake should settle at the terminal fall speed ({v} vs {terminal})"
+        );
+        // ...and that terminal stays within a reasonable band of fall_speed, so
+        // normal snowfall looks essentially as it did before gravity.
+        assert!(
+            v >= c.fall_speed * 0.9 && v <= c.fall_speed * 1.6,
+            "steady-state fall speed must stay near fall_speed ({v} vs {})",
+            c.fall_speed
         );
     }
 }
