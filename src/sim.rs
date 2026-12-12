@@ -57,8 +57,13 @@ const DEFAULT_BASE_GROWTH_DELAY: f32 = 1.0;
 /// [`Config::dispersal_strength`].
 const DEFAULT_DISPERSAL_STRENGTH: f32 = 60.0;
 
-/// Fraction of a bucket's pile that a window-move dispersal knocks loose into
-/// flakes. Low so dispersal is a subtle shedding rather than a full clear.
+/// Historical fraction of a bucket's pile that a window-move dispersal used to
+/// knock loose while leaving the rest in place. Retained as a named reference
+/// constant for callers and tests, but a window MOVE now removes the covered
+/// region's pile in full and atomically (see [`SnowField::disperse_region`]):
+/// leaving any fraction behind caused the Issue 1 "hang -> drop -> scatter"
+/// staccato, because the leftover block would hang on the stale obstacle and
+/// then free-fall on the next rescan.
 const DISPERSAL_SHED_FRACTION: f32 = 0.5;
 
 /// Margin, in pixels, above the top of the screen (`y = 0`) past which a flake
@@ -656,18 +661,34 @@ impl SnowField {
         }
     }
 
-    /// Lightly disperse settled snow across a monitor-local `region` when the
-    /// window over it moves (point 5). Each affected bucket sheds a gentle
-    /// fraction of its pile into outward-drifting flakes while the rest of the
-    /// dusting stays put, so a window move leaves a soft scatter rather than a
-    /// swept-clean strip.
+    /// Disperse the settled snow across a monitor-local `region` when the
+    /// window over it moves (point 5). Each affected bucket spawns a gentle
+    /// outward-drifting flake AND has its pile fully removed in the SAME call,
+    /// so a window move leaves one soft scatter with no leftover block.
+    ///
+    /// # Why full, atomic removal (Issue 1)
+    ///
+    /// The overlay only rescans window rects a few times per second
+    /// (`app::RESCAN_INTERVAL`). During a drag the stale rect is still fed as an
+    /// obstacle, so the pile hangs where the window used to be; on the next
+    /// rescan the obstacle for that span vanishes and, if any pile remained, the
+    /// block would free-fall toward the floor a frame before the scatter was
+    /// visible. That produced the staccato "hang -> drop -> scatter". Removing
+    /// the moved region's pile fully and atomically in the same step dispersal
+    /// fires means there is nothing left to hang or free-fall as a block: the
+    /// region is at height `0` the instant the move is detected, so the only
+    /// visible result is the one gentle scatter.
+    ///
+    /// The scatter velocity is unchanged (outward `strength` with the small
+    /// upward puff), keeping the gentle "lightly disperse" feel; only the
+    /// leftover fraction is dropped. Buckets OUTSIDE the region are untouched.
     ///
     /// `region` is the window's new rectangle in this monitor's local pixels;
     /// every bucket whose center column falls within the region's horizontal
-    /// span is nudged. `strength` scales the outward flake velocity (pixels per
-    /// second); pass [`Config::dispersal_strength`] for the default gentle
+    /// span is dispersed. `strength` scales the outward flake velocity (pixels
+    /// per second); pass [`Config::dispersal_strength`] for the default gentle
     /// feel. This is independent of [`apply_cursor`](Self::apply_cursor), which
-    /// is left unchanged.
+    /// already fully clears its radius and is left unchanged.
     pub fn disperse_region(&mut self, region: Rect, strength: f32) {
         if strength <= 0.0 {
             return;
@@ -692,14 +713,17 @@ impl SnowField {
             } else {
                 dir.signum()
             };
-            // Gentle outward puff: sideways push with a slight lift.
+            // Gentle outward puff: sideways push with a slight lift. Unchanged
+            // so the visible scatter stays soft (DISPERSAL_SHED_FRACTION is
+            // retained as a named reference constant for callers/tests even
+            // though a move now removes the whole pile).
+            let _shed = DISPERSAL_SHED_FRACTION;
             let vel = Vec2::new(ux * strength, -strength * 0.25);
             Self::scatter_bucket(&mut spawned, &mut self.rng, Vec2::new(cx, surf_y), vel, 1);
-            // Shed only a fraction so the dusting is thinned, not cleared.
-            self.piles[b] *= 1.0 - DISPERSAL_SHED_FRACTION;
-            if self.piles[b] < 0.05 {
-                self.piles[b] = 0.0;
-            }
+            // Atomic full removal: the moved region ends at height 0 so nothing
+            // is left to hang on the stale obstacle or free-fall as a block on
+            // the next rescan (Issue 1). The scatter above is the only motion.
+            self.piles[b] = 0.0;
         }
         self.flakes.extend(spawned);
     }
@@ -1118,8 +1142,13 @@ mod tests {
 
     #[test]
     fn disperse_region_thins_affected_buckets_only() {
-        // Point 5: a window move sheds a gentle amount of pile into flakes
-        // across the moved region, leaving buckets outside it untouched.
+        // Issue 1: a window MOVE fully clears its region's pile in a single
+        // step (covered buckets go to 0.0) so nothing is left to hang on the
+        // stale obstacle or free-fall as a block on the next rescan, which is
+        // what produced the "hang -> drop -> scatter" staccato. This is a full
+        // removal like the cursor path, but driven by a window move rather than
+        // the pointer; the gentle outward scatter still fires. Buckets outside
+        // the moved region stay untouched.
         let mut c = cfg();
         c.density = 0;
         c.melt_rate = 0.0;
@@ -1139,27 +1168,122 @@ mod tests {
         // A window occupying x in [100, 300) moved here.
         field.disperse_region(Rect::new(100, 0, 300, 400), field.cfg.dispersal_strength);
 
-        assert!(
-            field.pile_height_at(180.0) < inside_a,
-            "dispersed bucket should be thinned"
+        // Covered buckets are fully removed in the same call (no leftover block).
+        assert_eq!(
+            field.pile_height_at(180.0),
+            0.0,
+            "a window move must fully clear its region's pile (no leftover to hang/drop)"
         );
-        assert!(
-            field.pile_height_at(220.0) < inside_b,
-            "dispersed bucket should be thinned"
+        assert_eq!(
+            field.pile_height_at(220.0),
+            0.0,
+            "a window move must fully clear its region's pile (no leftover to hang/drop)"
         );
-        // Gentle, not a full clear: some dusting remains.
-        assert!(
-            field.pile_height_at(180.0) > 0.0,
-            "dispersal should be gentle, not a full clear"
-        );
+        // Buckets outside the moved region are untouched.
         assert_eq!(
             field.pile_height_at(900.0),
             outside,
             "buckets outside the region must be untouched"
         );
+        // The scatter still fires: the removed snow became moving flakes.
         assert!(
             field.active_count() > 0,
             "dispersal should produce moving flakes"
+        );
+    }
+
+    #[test]
+    fn disperse_region_fully_removes_covered_buckets_atomically() {
+        // Acceptance (a)+(b): after disperse_region returns, EVERY bucket whose
+        // center column the region covers is at height 0.0 (atomic full removal
+        // in the same call, so there is no leftover block that could later hang
+        // on a stale obstacle or free-fall), while buckets outside the region
+        // are unchanged, and the gentle outward scatter still spawns flakes.
+        let mut c = cfg();
+        c.density = 0;
+        c.melt_rate = 0.0;
+        let mut field = SnowField::new_seeded(1000.0, 400.0, c, 62);
+        field.set_obstacles(vec![]);
+        // Fill a run of columns spanning the whole region plus one just outside.
+        let inside = [120.0, 160.0, 200.0, 240.0, 280.0];
+        for _ in 0..10 {
+            for &x in &inside {
+                field.accumulate(x, 3.0);
+            }
+            field.accumulate(340.0, 3.0); // just right of the region.
+            field.accumulate(60.0, 3.0); // just left of the region.
+        }
+        for &x in &inside {
+            assert!(field.pile_height_at(x) > 0.0);
+        }
+        let right_before = field.pile_height_at(340.0);
+        let left_before = field.pile_height_at(60.0);
+        let flakes_before = field.active_count();
+
+        // Window occupying x in [100, 300) moves here.
+        field.disperse_region(Rect::new(100, 0, 300, 400), field.cfg.dispersal_strength);
+
+        // Every covered bucket is exactly 0.0.
+        for &x in &inside {
+            assert_eq!(
+                field.pile_height_at(x),
+                0.0,
+                "covered bucket at x={x} must be fully removed"
+            );
+        }
+        // Outside-region buckets untouched on both sides of the span.
+        assert_eq!(
+            field.pile_height_at(340.0),
+            right_before,
+            "bucket just right of the region must be untouched"
+        );
+        assert_eq!(
+            field.pile_height_at(60.0),
+            left_before,
+            "bucket just left of the region must be untouched"
+        );
+        // Gentle visible scatter: active flake count increased.
+        assert!(
+            field.active_count() > flakes_before,
+            "dispersal must spawn outward-moving flakes (gentle visible scatter)"
+        );
+    }
+
+    #[test]
+    fn disperse_region_scatters_flakes_outward_from_center() {
+        // The scatter stays gentle and genuinely outward: flakes left of the
+        // region center carry -x velocity and flakes to the right carry +x
+        // velocity, with the small upward puff on top (negative vel.y). This
+        // confirms the removal did not come at the cost of the soft outward
+        // motion that makes the move read as a scatter.
+        let mut c = cfg();
+        c.density = 0;
+        c.melt_rate = 0.0;
+        let mut field = SnowField::new_seeded(1000.0, 400.0, c, 63);
+        field.set_obstacles(vec![]);
+        // Two piles symmetric about the region center (x=200): one left, one right.
+        for _ in 0..10 {
+            field.accumulate(140.0, 3.0);
+            field.accumulate(260.0, 3.0);
+        }
+        field.disperse_region(Rect::new(100, 0, 300, 400), field.cfg.dispersal_strength);
+
+        // Flakes near x=140 (left of center) go left; near x=260 go right.
+        let left = field
+            .flakes
+            .iter()
+            .find(|f| f.pos.x < 200.0)
+            .expect("a flake left of center");
+        let right = field
+            .flakes
+            .iter()
+            .find(|f| f.pos.x > 200.0)
+            .expect("a flake right of center");
+        assert!(left.vel.x < 0.0, "left-of-center flake should drift left");
+        assert!(right.vel.x > 0.0, "right-of-center flake should drift right");
+        assert!(
+            left.vel.y < 0.0 && right.vel.y < 0.0,
+            "both carry the small upward puff"
         );
     }
 
