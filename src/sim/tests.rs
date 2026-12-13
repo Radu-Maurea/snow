@@ -490,6 +490,54 @@ fn snow_keeps_falling_evenly_instead_of_in_bands() {
 }
 
 #[test]
+fn set_config_density_change_takes_effect() {
+    // Start at a low density and let the field settle to it.
+    let mut c = cfg();
+    c.density = 50;
+    let mut field = SnowField::new_seeded(800.0, 600.0, c, 70);
+    for _ in 0..60 {
+        field.step(1.0 / 60.0);
+    }
+    assert!(field.active_count() <= 50);
+
+    // Raise the density: the next steps top the population up to the new
+    // target. maintain_density spawns up to `density` each step, so the count
+    // climbs promptly.
+    let mut hi = cfg();
+    hi.density = 400;
+    field.set_config(hi);
+    for _ in 0..5 {
+        field.step(1.0 / 60.0);
+    }
+    assert!(
+        field.active_count() > 50,
+        "raising density should grow the flake count (got {})",
+        field.active_count()
+    );
+    assert!(field.active_count() <= 400);
+    // And it steadies at the new ceiling.
+    for _ in 0..120 {
+        field.step(1.0 / 60.0);
+        assert!(field.active_count() <= 400);
+    }
+
+    // Lowering the density stops topping up; the count falls off as flakes
+    // reach the floor rather than being force-culled.
+    let mut lo = cfg();
+    lo.density = 20;
+    field.set_config(lo);
+    let before = field.active_count();
+    for _ in 0..600 {
+        field.step(1.0 / 60.0);
+    }
+    assert!(
+        field.active_count() <= 20,
+        "lowering density should let the count fall to the new target (was {before}, now {})",
+        field.active_count()
+    );
+}
+
+#[test]
 fn flakes_keep_different_fall_speeds() {
     let mut c = cfg();
     c.density = 100;

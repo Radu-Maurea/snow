@@ -24,8 +24,15 @@ snowing and goes fully idle (near 0% CPU) when paused.
   resize, minimize or close it and the snow shakes off.
 - **Cursor scatters snow.** Moving the pointer deflects nearby falling flakes
   and knocks settled piles loose, so you can push the snow around.
-- **System tray toggle and quit.** A notification-area icon offers *Toggle
-  snow* (pause/resume) and *Quit*.
+- **System tray toggle, settings and quit.** A notification-area icon offers
+  *Toggle snow* (pause/resume), *Settings…*, and *Quit*.
+- **Cozy settings window.** *Settings…* opens a log-cabin-themed window (built
+  with [Slint](https://slint.dev), compiled into the one native binary) where
+  you pick the **snow intensity** (Low / Medium / High / Max), choose **which
+  displays** snow on via a Windows-style numbered picker laid out from the real
+  monitor bounds (one, several, or all), and set **what pauses when an app goes
+  fullscreen** (only that display, or all displays). Choices are saved to
+  `%APPDATA%\snow\config.toml` and applied live while the snow keeps animating.
 - **One DPI-aware overlay per monitor.** Every attached display gets its own
   layered window sized to its exact bounds. The process declares
   `PER_MONITOR_AWARE_V2` DPI awareness so sizes are in true physical pixels and
@@ -56,8 +63,12 @@ Double-click `snow.exe`, or launch it from a terminal:
 target\release\snow.exe
 ```
 
-Snow starts immediately on every display. Click the tray icon to open the menu:
-*Toggle snow* pauses or resumes the effect, *Quit* removes the icon and exits.
+Snow starts immediately on the selected displays (every display on first run).
+Click the tray icon to open the menu: *Toggle snow* pauses or resumes the
+effect, *Settings…* opens the settings window, *Quit* removes the icon and
+exits. Settings are read from `%APPDATA%\snow\config.toml` at startup (sensible
+defaults on first run: medium intensity, all displays, pause only the covered
+display) and persist across runs.
 Every Windows build sets `windows_subsystem = "windows"` so no console window
 appears (debug or release). Fatal startup errors are reported with a message
 box rather than written to a console, which does not exist for a windowed app.
@@ -153,6 +164,146 @@ scattering works across displays. On `WM_DISPLAYCHANGE` or `WM_DPICHANGED`
 (a resolution, DPI, or topology change) the overlay set is torn down and rebuilt
 from a fresh enumeration.
 
+## Settings window and live apply
+
+The settings screen is a [Slint](https://slint.dev) window described in
+`ui/settings.slint` and compiled into the binary at build time by `slint-build`
+(see `build.rs`); its generated Rust is pulled in with
+`slint::include_modules!()`. There is **no extra runtime dependency**: the UI
+ships inside the one native `snow.exe`. All theme values (wood/firelight colors,
+spacing, radii, fonts) live in a single `global Theme` block at the top of the
+`.slint` file so the look can be iterated without touching layout. The intended
+look is a cozy log cabin with a fireplace and snow falling outside a window,
+with the controls integrated into the decor; that direction was described by the
+user rather than bundled as image assets, so the window is built entirely from
+Slint primitives and gradients (no reference pictures ship with the repo).
+
+**Threading, and why.** The app's main thread runs a single-threaded Win32
+message loop that paces itself by parking in `MsgWaitForMultipleObjects` (while
+snowing) or `GetMessage` (while idle), and its `thread_local` control block is
+not `Send`. Slint needs its own event loop too, and on Windows a Slint window
+must be driven on the thread that runs that loop. Running both loops on one
+thread would mean either freezing the snow while the window is open or
+interleaving two event pumps and fighting the existing frame pacing. So when you
+choose *Settings…*, the owner window spawns **one** dedicated `std::thread`
+(`src/settings_window.rs`) that creates the window and runs Slint's event loop
+there. The main frame loop never blocks on it, so the snow keeps animating while
+the settings window is open and its pacing is untouched. Communication is
+one-way and `Send`-only: the settings thread sends the chosen `Settings` back
+over an `std::sync::mpsc` channel, and the main loop drains it with a
+non-blocking `try_recv()` once per frame. This split is also what the type
+system wants, because Slint's objects are not `Send`; keeping every Slint value
+and every `HWND` on its own thread means only the plain, serializable `Settings`
+and the monitor pixel bounds cross the boundary. A single-window guard
+(`Arc<AtomicBool>`) makes a second *Settings…* click while one is open a no-op;
+the thread clears it when the window closes.
+
+**Live apply.** When a new `Settings` arrives, the main loop applies it without
+a restart: it pushes the intensity's density into every overlay's `SnowField`
+(`SnowField::set_config`), reconciles the overlay set so only selected displays
+have an overlay (destroying/creating as needed, preserving untouched displays'
+piles), and updates the pause scope. The pause decision itself is the pure,
+host-tested `config::overlays_hidden(scope, &covered)`: under the default
+*only that display* it hides just the covered overlays (today's behavior), and
+under *all displays* it hides every overlay whenever any one display is covered.
+
+## Settings and configuration
+
+Your choices from the settings window are persisted to a small TOML file and
+read back at startup, so the overlay comes up the way you left it.
+
+**Location.** The file is `%APPDATA%\snow\config.toml` on Windows. The path is
+resolved with the [`directories`](https://crates.io/crates/directories) crate
+(`ProjectDirs::from("", "", "snow")`, whose `config_dir()` is the Roaming
+AppData `snow` folder); the parent directory is created on the first save. The
+logic lives in `src/config.rs`.
+
+**First-run defaults.** With no file present (or an unreadable / corrupt one),
+`snow` falls back to sensible defaults: **medium** intensity, **all** displays,
+and pause **only the covered display**. Each field is written with
+`#[serde(default)]`, so an older or partial config still loads and any missing
+field takes its default rather than failing.
+
+**Save failures are surfaced, not swallowed.** If writing `config.toml` fails
+(read-only profile, a permissions problem), the settings window shows a warning
+message box explaining that the choices apply for this session but will not be
+remembered after you quit. The box uses the same `MessageBoxW` mechanism as the
+fatal-startup-error box, but with a warning icon and non-fatal wording, so a
+save failure is never silently lost. The in-memory live apply still happens.
+
+**Apply is a no-op when nothing changed.** OK/Apply compare the chosen settings
+against what is already applied and do nothing when they match: no file rewrite,
+no channel send, so no overlay reconcile or window rescan. Clicking Apply
+repeatedly, or OK with no edits, costs nothing.
+
+**Schema and example.** Three fields, serialized by `serde` + `toml` exactly as
+shown (this is the default config, which is what a fresh install writes):
+
+```toml
+# How heavy the snowfall is: "low" | "medium" | "high" | "max"
+intensity = "medium"
+# Which displays snow on: the string "all", or a table selecting indices
+displays = "all"
+# What pauses when a display is covered by a fullscreen/maximized app:
+# "that-display" (only the covered display) | "all-displays" (every display)
+pause_scope = "that-display"
+```
+
+To snow on only specific displays, replace the `displays = "all"` line with a
+`[displays]` table listing the zero-based monitor indices (in enumeration
+order). For example, snow on the first and third monitors only, at high
+intensity, pausing everything on fullscreen:
+
+```toml
+intensity = "high"
+pause_scope = "all-displays"
+
+[displays]
+some = [0, 2]
+```
+
+The field spellings are fixed by the serializer: `intensity` is lowercase,
+`pause_scope` is kebab-case (`"that-display"` / `"all-displays"`), and the
+`displays` table key is snake_case (`some`). Display selection is stored by
+index/order rather than by handle, because the Win32 `HMONITOR` values are not
+stable across sessions; out-of-range or duplicate indices in a hand-edited file
+are filtered and de-duplicated at load so a stale selection can never produce an
+invalid overlay.
+
+**Never zero displays.** Deselecting every display in the picker, or a
+hand-edited `some = []`, or a selection whose indices are all gone, does **not**
+leave the app with no overlays and no snow. An empty selection is treated as
+*all displays*: `DisplaySelection::from_selected_indices` collapses both "all
+selected" and "none selected" to `All`, `config::load` rewrites an empty
+`some = []` to `all`, and startup normalizes the loaded selection against the
+live monitor count (`Settings::normalized`) so an all-out-of-range selection
+falls back to `All` too. This guard is pure logic and host-tested.
+
+**Changing displays while settings is open.** Selection is by enumeration
+index, so a display being added, removed, or reordered *while the settings
+window is open* could in principle map the indices you clicked onto different
+monitors. The engine keeps the applied `Settings` as the single source of truth
+and re-derives the overlay set from it against a **fresh** monitor enumeration
+on every `WM_DISPLAYCHANGE` rebuild (`reconcile_overlays`), so the selection is
+always re-evaluated against the current monitor order rather than a stale
+snapshot. The practical limitation remains that the numbers in an *already open*
+picker refer to the enumeration at the moment it opened; reopen the window after
+changing your display arrangement to see the current numbering.
+
+**Intensity → density.** Intensity maps to a target active flake count per
+monitor; every other simulation parameter (fall speed, wind, pile caps, growth,
+shake) keeps its tuned default.
+
+| Intensity | Flakes per monitor |
+| --------- | ------------------ |
+| Low       | 120                |
+| Medium    | 300                |
+| High      | 600                |
+| Max       | 1000               |
+
+Medium (300) equals the overlay's previous fixed default density, so an
+existing install behaves identically until you raise or lower the intensity.
+
 ## Verification status
 
 This project was developed and checked on a **Linux** build host, which cannot
@@ -162,20 +313,34 @@ run or link a Windows binary. Be precise about what that means:
 
 - `cargo check --target x86_64-pc-windows-gnu` type-checks **all** Windows code
   (monitor enumeration, window scanning, the layered-window renderer, the
-  overlay windows, the tray, and the app loop) against the real `windows`-crate
-  Win32 API surface. It completes with **0 errors and 0 warnings**. This check
-  also runs `build.rs`, which compiles and embeds the icon resource
-  (`assets/app.rc` -> `assets/icon.ico`) with `llvm-windres`, so the resource
-  compile is exercised here even though the icon's appearance is not.
+  overlay windows, the tray, the settings window + its thread wiring, and the
+  app loop) against the real `windows`-crate Win32 API surface. It completes
+  with **0 errors and 0 warnings**. This check runs `build.rs`, which compiles
+  and embeds the icon resource (`assets/app.rc` -> `assets/icon.ico`) with
+  `llvm-windres` **and** compiles `ui/settings.slint` with `slint-build`, so
+  both the resource compile and the Slint UI compile are exercised here even
+  though neither's on-screen appearance is.
+- `cargo clippy --target x86_64-pc-windows-gnu` is clean (no warnings).
 - `cargo test` runs the platform-independent logic on the host: the geometry /
-  collision math (`geom`) and the snow physics, accumulation, and cursor-push
-  simulation (`sim`). All **48** unit tests pass.
+  collision math (`geom`), the snow physics/accumulation/cursor-push simulation
+  (`sim`, including `SnowField::set_config`), and the persisted settings model
+  (`config`: TOML round-trip and defaults, intensity → density mapping,
+  display-selection logic including the empty-selection guard and
+  normalization, and the pause-scope decision). All **56** unit tests pass.
 
 **Requires a Windows 11 machine (NOT run or observed here):**
 
 - Actual rendering of the snow, true per-pixel transparency, and click-through
   behavior.
-- The system tray icon, its menu, and the toggle/quit commands at runtime.
+- The system tray icon, its menu, and the toggle/settings/quit commands at
+  runtime.
+- The settings window: its cozy log-cabin **appearance**, that *Settings…*
+  opens it, that the intensity selector, the numbered display picker, and the
+  pause-scope choice work, and that OK/Apply persist to
+  `%APPDATA%\snow\config.toml` and apply live (selected-only overlays,
+  intensity-driven density, pause scope) while the snow keeps animating. None
+  of this runtime or visual behavior could be executed or observed on the Linux
+  host; it must be confirmed on Windows 11.
 - Multi-monitor and mixed-DPI runtime behavior (overlay placement, per-display
   scaling, display-change rebuilds).
 - The snowflake icon's on-screen appearance: that the embedded resource shows

@@ -1,0 +1,385 @@
+// snow settings window — a cozy log-cabin themed setter screen.
+//
+// THEME: a warm log-cabin interior. Horizontal "log" wood walls, a glowing
+// fireplace, and a dark window pane where snow falls outside. The settings
+// controls (intensity, display picker, pause scope) are integrated into the
+// decor as warm wooden panels. The whole look is built purely from Slint
+// primitives/gradients — NO external image files — so it ships inside the one
+// native binary.
+//
+// All visual values (colors, spacing, radii, fonts) live in `global Theme`
+// below so the user can iterate the look on Windows without touching layout.
+//
+// RUST INTERFACE (stable names the Rust side in src/settings_window.rs binds):
+//   in-out property <int> intensity         0=Low 1=Medium 2=High 3=Max
+//   in-out property <int> pause_scope        0=that-display 1=all-displays
+//   in property <[DisplayRect]> displays     per-monitor layout + selection
+//   callback toggle_display(int)             toggle selection of a display index
+//   callback select_all_displays()           select every display
+//
+// EMPTY-SELECTION BEHAVIOR: the picker lets you toggle displays freely, down to
+// zero selected. Rather than block the last click (which feels broken), an
+// empty selection is treated as "all displays" when it is committed: Rust's
+// DisplaySelection::from_selected_indices collapses both "all selected" and
+// "none selected" to All, so the app can never end up with zero overlays and no
+// snow. See src/config.rs and src/settings_window.rs::selection_from_model.
+//   callback apply()                         persist + live-apply, keep open
+//   callback ok()                            persist + live-apply, then close
+//   callback cancel()                        discard, then close
+// The display rectangles are given in NORMALIZED preview coordinates (x,y,w,h
+// in 0..1 of the preview area), computed by Rust from the real monitor bounds
+// so their relative positions/sizes match the Windows Display-settings view.
+
+// One monitor rectangle in the picker. `x,y,w,h` are normalized (0..1) within
+// the preview area; `index` is the 0-based enumeration order (the number drawn
+// is index + 1); `selected` drives the highlight.
+export struct DisplayRect {
+    x: float,
+    y: float,
+    w: float,
+    h: float,
+    index: int,
+    selected: bool,
+}
+
+// Every tunable look value in one place. Edit here to re-theme.
+export global Theme {
+    // --- Wood walls / logs ---
+    out property <color> wood_dark: #3a2518;
+    out property <color> wood_mid: #5a3a22;
+    out property <color> wood_light: #6e4a2c;
+    out property <color> log_line: #2a180e;
+    // --- Fireplace glow ---
+    out property <color> fire_core: #ffd27a;
+    out property <color> fire_mid: #ff8a3d;
+    out property <color> fire_edge: #7a2d10;
+    // --- Night window (snow outside) ---
+    out property <color> night_top: #0e1626;
+    out property <color> night_bottom: #1b2a44;
+    out property <color> snow_dot: #eef4ff;
+    out property <color> pane_frame: #43301d;
+    // --- Panels the controls sit on ---
+    out property <color> panel_bg: #4a321d;
+    out property <color> panel_bg_warm: #52361f;
+    out property <color> panel_border: #2a180e;
+    // --- Text ---
+    out property <color> text_main: #f7ecd9;
+    out property <color> text_dim: #c9b79a;
+    out property <color> text_on_accent: #2a180e;
+    // --- Accent (selected / primary button): warm amber firelight ---
+    out property <color> accent: #e8912f;
+    out property <color> accent_hi: #ffb24d;
+    out property <color> accent_lo: #b96a1c;
+    // --- Buttons (neutral) ---
+    out property <color> btn_bg: #5a3a22;
+    out property <color> btn_bg_hover: #6e4a2c;
+    // --- Geometry ---
+    out property <length> radius: 8px;
+    out property <length> radius_sm: 5px;
+    out property <length> pad: 16px;
+    out property <length> gap: 12px;
+    // --- Fonts ---
+    out property <length> font_title: 20px;
+    out property <length> font_label: 14px;
+    out property <length> font_body: 13px;
+}
+
+// A horizontal "log wall" background built from stacked gradient bands with
+// thin dark seams, evoking stacked logs. Purely decorative.
+component LogWall inherits Rectangle {
+    background: @linear-gradient(0deg, Theme.wood_dark 0%, Theme.wood_mid 50%, Theme.wood_light 100%);
+    // Seam lines between logs.
+    for row in 6: Rectangle {
+        x: 0;
+        y: parent.height / 6 * row;
+        width: parent.width;
+        height: 2px;
+        background: Theme.log_line;
+        opacity: 0.5;
+    }
+}
+
+// The fireplace: a soft radial firelight glow with flame-colored bands and a
+// stone-dark hearth. Decorative; anchors the cozy mood in the header.
+component Fireplace inherits Rectangle {
+    background: Theme.fire_edge;
+    border-radius: Theme.radius;
+    clip: true;
+    // Flame body: warm vertical gradient.
+    Rectangle {
+        x: parent.width * 0.2;
+        width: parent.width * 0.6;
+        y: parent.height * 0.25;
+        height: parent.height * 0.7;
+        border-radius: self.width / 2;
+        background: @linear-gradient(0deg, Theme.fire_mid 0%, Theme.fire_core 100%);
+    }
+    // Inner hot core.
+    Rectangle {
+        x: parent.width * 0.38;
+        width: parent.width * 0.24;
+        y: parent.height * 0.45;
+        height: parent.height * 0.5;
+        border-radius: self.width / 2;
+        background: Theme.fire_core;
+        opacity: 0.9;
+    }
+}
+
+// The night window: dark sky gradient with little white snow dots, framed in
+// wood. Reinforces "snow falling outside the window".
+component NightWindow inherits Rectangle {
+    background: Theme.pane_frame;
+    border-radius: Theme.radius_sm;
+    clip: true;
+    Rectangle {
+        x: 4px; y: 4px;
+        width: parent.width - 8px;
+        height: parent.height - 8px;
+        border-radius: 2px;
+        clip: true;
+        background: @linear-gradient(180deg, Theme.night_top 0%, Theme.night_bottom 100%);
+        // A scatter of snow dots. Fixed positions (decorative, not animated in
+        // the setter screen); the live snow is the actual overlay.
+        for p in [
+            {x: 0.12, y: 0.18, r: 2px}, {x: 0.34, y: 0.42, r: 1.5px},
+            {x: 0.58, y: 0.12, r: 2.5px}, {x: 0.78, y: 0.36, r: 1.5px},
+            {x: 0.22, y: 0.66, r: 2px}, {x: 0.48, y: 0.78, r: 1.5px},
+            {x: 0.7, y: 0.64, r: 2px}, {x: 0.88, y: 0.82, r: 1.5px},
+            {x: 0.16, y: 0.9, r: 1.5px}, {x: 0.62, y: 0.9, r: 2px},
+        ]: Rectangle {
+            x: parent.width * p.x;
+            y: parent.height * p.y;
+            width: p.r * 2;
+            height: p.r * 2;
+            border-radius: p.r;
+            background: Theme.snow_dot;
+            opacity: 0.85;
+        }
+    }
+}
+
+// A warm wooden panel that groups a control under a title.
+component Panel inherits Rectangle {
+    in property <string> title;
+    background: Theme.panel_bg_warm;
+    border-color: Theme.panel_border;
+    border-width: 1px;
+    border-radius: Theme.radius;
+    VerticalLayout {
+        padding: Theme.pad;
+        spacing: Theme.gap;
+        Text {
+            text: root.title;
+            color: Theme.text_dim;
+            font-size: Theme.font_label;
+            font-weight: 700;
+        }
+        @children
+    }
+}
+
+// A segmented-button option used for intensity and pause-scope. Highlights
+// when `selected`; reports clicks via `clicked`.
+component Segment inherits Rectangle {
+    in property <string> label;
+    in property <bool> selected;
+    callback clicked();
+    height: 34px;
+    border-radius: Theme.radius_sm;
+    border-width: 1px;
+    border-color: root.selected ? Theme.accent_hi : Theme.panel_border;
+    background: root.selected
+        ? @linear-gradient(180deg, Theme.accent_hi 0%, Theme.accent 60%, Theme.accent_lo 100%)
+        : (touch.has-hover ? Theme.btn_bg_hover : Theme.btn_bg);
+    animate background { duration: 120ms; }
+    Text {
+        text: root.label;
+        color: root.selected ? Theme.text_on_accent : Theme.text_main;
+        font-size: Theme.font_body;
+        font-weight: root.selected ? 700 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+// A dialog push button. `primary` gives it the amber accent styling.
+component Btn inherits Rectangle {
+    in property <string> label;
+    in property <bool> primary;
+    callback clicked();
+    min-width: 88px;
+    height: 34px;
+    border-radius: Theme.radius_sm;
+    border-width: 1px;
+    border-color: root.primary ? Theme.accent_hi : Theme.panel_border;
+    background: root.primary
+        ? (touch.has-hover ? Theme.accent_hi : Theme.accent)
+        : (touch.has-hover ? Theme.btn_bg_hover : Theme.btn_bg);
+    animate background { duration: 120ms; }
+    Text {
+        text: root.label;
+        color: root.primary ? Theme.text_on_accent : Theme.text_main;
+        font-size: Theme.font_body;
+        font-weight: root.primary ? 700 : 500;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+    touch := TouchArea {
+        clicked => { root.clicked(); }
+    }
+}
+
+export component SettingsWindow inherits Window {
+    title: "snow — settings";
+    // A fixed, comfortable size; the layout adapts within it.
+    width: 560px;
+    height: 620px;
+    background: Theme.wood_dark;
+
+    // --- Rust-bound state (stable names) ---
+    in-out property <int> intensity: 1;
+    in-out property <int> pause_scope: 0;
+    in property <[DisplayRect]> displays;
+
+    callback toggle_display(int);
+    callback select_all_displays();
+    callback apply();
+    callback ok();
+    callback cancel();
+
+    // Log-wall backdrop fills the window.
+    LogWall { width: 100%; height: 100%; }
+
+    VerticalLayout {
+        padding: Theme.pad;
+        spacing: Theme.gap;
+
+        // --- Header: fireplace + title + night window ---
+        HorizontalLayout {
+            height: 96px;
+            spacing: Theme.gap;
+            Fireplace { width: 96px; }
+            VerticalLayout {
+                alignment: center;
+                Text {
+                    text: "snow";
+                    color: Theme.text_main;
+                    font-size: Theme.font_title;
+                    font-weight: 800;
+                }
+                Text {
+                    text: "cozy settings";
+                    color: Theme.text_dim;
+                    font-size: Theme.font_body;
+                }
+            }
+            NightWindow { horizontal-stretch: 1; }
+        }
+
+        // --- Intensity ---
+        Panel {
+            title: "Snow intensity";
+            HorizontalLayout {
+                spacing: 8px;
+                Segment {
+                    label: "Low"; selected: root.intensity == 0; horizontal-stretch: 1;
+                    clicked => { root.intensity = 0; }
+                }
+                Segment {
+                    label: "Medium"; selected: root.intensity == 1; horizontal-stretch: 1;
+                    clicked => { root.intensity = 1; }
+                }
+                Segment {
+                    label: "High"; selected: root.intensity == 2; horizontal-stretch: 1;
+                    clicked => { root.intensity = 2; }
+                }
+                Segment {
+                    label: "Max"; selected: root.intensity == 3; horizontal-stretch: 1;
+                    clicked => { root.intensity = 3; }
+                }
+            }
+        }
+
+        // --- Display picker ---
+        Panel {
+            title: "Displays — click to snow on one, several, or all";
+            vertical-stretch: 1;
+            // The preview area the normalized rectangles are laid out within.
+            preview := Rectangle {
+                vertical-stretch: 1;
+                background: Theme.night_top;
+                border-radius: Theme.radius_sm;
+                border-width: 1px;
+                border-color: Theme.panel_border;
+                clip: true;
+                for d in root.displays: Rectangle {
+                    // Inset by 6px so adjacent monitors have a visible gap.
+                    x: preview.width * d.x + 6px;
+                    y: preview.height * d.y + 6px;
+                    width: max(0px, preview.width * d.w - 12px);
+                    height: max(0px, preview.height * d.h - 12px);
+                    border-radius: 4px;
+                    border-width: 2px;
+                    border-color: d.selected ? Theme.accent_hi : Theme.text_dim;
+                    background: d.selected
+                        ? @linear-gradient(180deg, Theme.accent 0%, Theme.accent_lo 100%)
+                        : #2b3650;
+                    animate background { duration: 120ms; }
+                    Text {
+                        text: d.index + 1;
+                        color: d.selected ? Theme.text_on_accent : Theme.text_main;
+                        font-size: 22px;
+                        font-weight: 800;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+                    TouchArea {
+                        clicked => { root.toggle_display(d.index); }
+                    }
+                }
+            }
+            Btn {
+                label: "Select all displays";
+                clicked => { root.select_all_displays(); }
+            }
+        }
+
+        // --- Pause scope ---
+        Panel {
+            title: "When an app goes fullscreen, stop snow on…";
+            HorizontalLayout {
+                spacing: 8px;
+                Segment {
+                    label: "Only that display"; selected: root.pause_scope == 0; horizontal-stretch: 1;
+                    clicked => { root.pause_scope = 0; }
+                }
+                Segment {
+                    label: "All displays"; selected: root.pause_scope == 1; horizontal-stretch: 1;
+                    clicked => { root.pause_scope = 1; }
+                }
+            }
+        }
+
+        // --- Dialog buttons ---
+        HorizontalLayout {
+            spacing: 8px;
+            alignment: end;
+            Btn {
+                label: "Cancel";
+                clicked => { root.cancel(); }
+            }
+            Btn {
+                label: "Apply";
+                clicked => { root.apply(); }
+            }
+            Btn {
+                label: "OK"; primary: true;
+                clicked => { root.ok(); }
+            }
+        }
+    }
+}

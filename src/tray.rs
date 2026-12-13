@@ -38,6 +38,8 @@ const TRAY_ICON_ID: u32 = 1;
 pub const CMD_TOGGLE: u32 = 100;
 /// `WM_COMMAND` id for the "Quit" menu item.
 pub const CMD_QUIT: u32 = 101;
+/// `WM_COMMAND` id for the "Settings..." menu item.
+pub const CMD_SETTINGS: u32 = 102;
 
 /// Owns the notification-area icon for its lifetime and removes it on drop.
 pub struct Tray {
@@ -106,6 +108,13 @@ impl Tray {
                 CMD_TOGGLE as usize,
                 windows::core::w!("Toggle snow"),
             );
+            // "Settings..." sits between Toggle snow and Quit.
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                CMD_SETTINGS as usize,
+                windows::core::w!("Settings..."),
+            );
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
@@ -157,6 +166,8 @@ impl Drop for Tray {
 pub enum TrayCommand {
     /// Flip the running/paused flag.
     Toggle,
+    /// Open the settings window.
+    Settings,
     /// Quit the app (the caller should `PostQuitMessage`).
     Quit,
     /// Not a tray command id.
@@ -167,6 +178,7 @@ pub enum TrayCommand {
 pub fn handle_command(wparam: WPARAM) -> TrayCommand {
     match (wparam.0 & 0xFFFF) as u32 {
         CMD_TOGGLE => TrayCommand::Toggle,
+        CMD_SETTINGS => TrayCommand::Settings,
         CMD_QUIT => TrayCommand::Quit,
         _ => TrayCommand::Ignored,
     }

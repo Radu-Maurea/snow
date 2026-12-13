@@ -325,6 +325,19 @@ impl SnowField {
         self.floor
     }
 
+    /// Replace the tunable configuration, e.g. when the user changes the snow
+    /// intensity in the settings window.
+    ///
+    /// Only the stored [`Config`] is swapped; nothing is reset. A lower
+    /// `density` lets the active flake count fall naturally as flakes reach the
+    /// floor (the field never force-culls to shrink), while a higher `density`
+    /// is topped up by [`maintain_density`](SnowField::maintain_density) on the
+    /// next [`step`](SnowField::step). Existing piles are untouched. This is the
+    /// hook the Windows live-apply path pushes `Settings::to_sim_config()` into.
+    pub fn set_config(&mut self, cfg: Config) {
+        self.cfg = cfg;
+    }
+
     /// Set the desktop floor (monitor-local y), e.g. the top of the taskbar.
     /// A value outside `(0, height]` falls back to the bottom of the field.
     pub fn set_floor(&mut self, y: f32) {

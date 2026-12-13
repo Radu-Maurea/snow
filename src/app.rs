@@ -28,6 +28,9 @@
 //! cleanly: overlays destroyed, icon removed, loop exited.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use windows::core::Result;
@@ -45,6 +48,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DESTROY, WM_QUIT, WNDCLASSW, WS_OVERLAPPED,
 };
 
+use crate::config::{self, PauseScope, Settings};
 use crate::geom::Vec2;
 use crate::monitor::enumerate_monitors;
 use crate::overlay;
@@ -88,14 +92,43 @@ struct AppControl {
     quit: bool,
     /// The live tray handle, needed to show the popup menu on a tray click.
     tray: Option<Tray>,
+    /// Which overlays to pause when a display is covered by a fullscreen app.
+    /// Seeded from the persisted settings at startup and updated live when the
+    /// user applies a new choice in the settings window.
+    pause_scope: PauseScope,
+    /// The settings the engine is currently running: seeded from the persisted
+    /// config at startup and replaced whenever the settings window applies a
+    /// change. The frame loop reads the display selection out of this when a
+    /// display topology change (`WM_DISPLAYCHANGE`) forces an overlay rebuild,
+    /// so the rebuild re-derives the selection against the fresh monitor
+    /// enumeration instead of snowing on every display. Keeping it here (rather
+    /// than only in the picker's snapshot) is what makes index-based selection
+    /// robust to re-enumeration: the single source of truth is re-evaluated
+    /// against the live monitor order on every rebuild. See `reconcile_overlays`
+    /// and `rebuild_overlays`.
+    settings: Settings,
+    /// Sender the owner wndproc clones into the spawned settings thread; the
+    /// thread sends the chosen [`Settings`] back here on Apply/OK and the main
+    /// loop drains it with `try_recv`. `None` until `run` wires the channel.
+    settings_tx: Option<Sender<Settings>>,
+    /// Single-window guard: `true` while a settings window is open, so a second
+    /// "Settings…" click is ignored. Shared with the spawned thread, which
+    /// clears it when its event loop returns. An `Arc<AtomicBool>` (not a plain
+    /// `bool`) because it is read/written from both the UI thread and the
+    /// settings thread.
+    settings_open: Arc<AtomicBool>,
 }
 
 thread_local! {
-    static CONTROL: RefCell<AppControl> = const { RefCell::new(AppControl {
+    static CONTROL: RefCell<AppControl> = RefCell::new(AppControl {
         running: true,
         quit: false,
         tray: None,
-    }) };
+        pause_scope: PauseScope::ThatDisplay,
+        settings: Settings::default(),
+        settings_tx: None,
+        settings_open: Arc::new(AtomicBool::new(false)),
+    });
 }
 
 /// Class name for the hidden tray owner / message window.
@@ -111,15 +144,39 @@ pub fn run() -> Result<()> {
     // tray callback plus menu `WM_COMMAND`s. It never draws and has no timer.
     let owner = create_owner_window()?;
 
-    // One overlay (+ field + renderer) per monitor.
-    let mut overlays = create_overlays();
+    // Load the persisted settings (or Default on first run: Medium / All /
+    // ThatDisplay — today's visible behavior). These seed the overlays, the
+    // per-field density and the pause scope below. Normalize the display
+    // selection against the live monitor count so a stale/empty selection whose
+    // indices are all gone collapses to All instead of leaving the app with no
+    // overlays (the empty-selection guard, holding across restarts).
+    let settings = {
+        let loaded = config::load();
+        let monitor_count = enumerate_monitors().len();
+        loaded.normalized(monitor_count)
+    };
+
+    // The settings window runs on its own thread and sends the chosen Settings
+    // back over this channel; the main loop drains the receiver each iteration.
+    // See `settings_window` for why Slint runs off the Win32 thread.
+    let (settings_tx, settings_rx) = std::sync::mpsc::channel::<Settings>();
+    CONTROL.with(|c| {
+        let mut c = c.borrow_mut();
+        c.pause_scope = settings.pause_scope;
+        c.settings = settings.clone();
+        c.settings_tx = Some(settings_tx);
+    });
+
+    // One overlay (+ field + renderer) per SELECTED monitor, each field seeded
+    // with the configured intensity (density).
+    let mut overlays = create_overlays(&settings);
 
     // Tray icon owned by the hidden window; stored in the thread-local so the
     // owner wndproc can pop its menu.
     let tray = Tray::new(owner)?;
     CONTROL.with(|c| c.borrow_mut().tray = Some(tray));
 
-    run_loop(&mut overlays);
+    run_loop(&mut overlays, &settings_rx);
 
     // Clean shutdown: destroy overlays and drop the tray (removes its icon).
     for &hwnd in &overlays {
@@ -129,14 +186,137 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
-/// Create one overlay window per enumerated monitor. Failures to create an
-/// individual overlay are skipped so a single bad display does not abort the
-/// whole app.
-fn create_overlays() -> Vec<HWND> {
-    enumerate_monitors()
+/// Create one overlay window per **selected** monitor, seeding each field with
+/// the intensity from `settings`. Failures to create an individual overlay are
+/// skipped so a single bad display does not abort the whole app.
+///
+/// Selection is by enumeration index (the order [`enumerate_monitors`]
+/// returns), matching [`config::DisplaySelection`]: with the default
+/// [`config::DisplaySelection::All`] every monitor gets an overlay, as today.
+fn create_overlays(settings: &Settings) -> Vec<HWND> {
+    let cfg = settings.to_sim_config();
+    let monitors = enumerate_monitors();
+    settings
+        .displays
+        .selected_indices(monitors.len())
         .into_iter()
-        .filter_map(|m| overlay::create_overlay(m).ok())
+        .filter_map(|index| overlay::create_overlay(monitors[index]).ok())
+        .inspect(|&hwnd| {
+            // Seed the field's density/config from the chosen intensity. The
+            // overlay creates its field at Config::default(); push the
+            // configured one so startup honors the persisted intensity.
+            unsafe {
+                overlay::with_state(hwnd, |state| state.field.set_config(cfg));
+            }
+        })
         .collect()
+}
+
+/// Drain every [`Settings`] the settings thread has sent and apply the most
+/// recent one live. Returns `true` if a rebuild of the overlay set happened
+/// (the caller then forces a fresh window scan).
+///
+/// Live application has three parts, matching the three settings fields:
+///
+/// * **Intensity** — push `settings.to_sim_config()` into every remaining
+///   overlay's [`SnowField`] via [`overlay::with_state`] +
+///   [`crate::sim::SnowField::set_config`]; the density change takes effect on
+///   the next step.
+/// * **Display selection** — reconcile the overlay set so only selected
+///   monitors have an overlay: destroy overlays for now-unselected displays,
+///   create them for newly-selected ones, leave the rest in place (preserving
+///   their piles).
+/// * **Pause scope** — store it in `CONTROL`; the frame loop's pause decision
+///   reads it through [`config::overlays_hidden`].
+fn apply_pending_settings(overlays: &mut Vec<HWND>, settings_rx: &Receiver<Settings>) -> bool {
+    // Coalesce: if several arrived, only the newest matters.
+    let mut latest = None;
+    while let Ok(s) = settings_rx.try_recv() {
+        latest = Some(s);
+    }
+    let Some(settings) = latest else {
+        return false;
+    };
+
+    // Store the new settings (pause scope + the full settings the frame loop
+    // and any later display-change rebuild read back).
+    CONTROL.with(|c| {
+        let mut c = c.borrow_mut();
+        c.pause_scope = settings.pause_scope;
+        c.settings = settings.clone();
+    });
+
+    // Display selection: rebuild the overlay set for the new selection.
+    let rebuilt = reconcile_overlays(overlays, &settings);
+
+    // Intensity: push the new density into every (remaining) field.
+    let cfg = settings.to_sim_config();
+    for &hwnd in overlays.iter() {
+        unsafe {
+            overlay::with_state(hwnd, |state| state.field.set_config(cfg));
+        }
+    }
+
+    rebuilt
+}
+
+/// Reconcile the live overlay set with `settings.displays`: keep overlays for
+/// still-selected monitors, destroy those for deselected monitors, and create
+/// overlays for newly-selected monitors. Returns `true` if any overlay was
+/// created or destroyed.
+///
+/// Selection is by enumeration index. An overlay is matched to its monitor
+/// index by comparing its stored `HMONITOR` against a fresh enumeration, so the
+/// mapping stays correct even if the enumeration order is stable across the
+/// session (the documented identity model).
+fn reconcile_overlays(overlays: &mut Vec<HWND>, settings: &Settings) -> bool {
+    let monitors = enumerate_monitors();
+    let selected: Vec<bool> = (0..monitors.len())
+        .map(|i| settings.displays.is_selected(i))
+        .collect();
+
+    // Which monitor handles currently have an overlay.
+    let have: Vec<windows::Win32::Graphics::Gdi::HMONITOR> = overlays
+        .iter()
+        .filter_map(|&hwnd| unsafe { overlay::with_state(hwnd, |s| s.monitor.handle) })
+        .collect();
+
+    let mut changed = false;
+    let cfg = settings.to_sim_config();
+
+    // Destroy overlays whose monitor is no longer selected (or vanished).
+    overlays.retain(|&hwnd| {
+        let keep = unsafe {
+            overlay::with_state(hwnd, |state| {
+                monitors
+                    .iter()
+                    .position(|m| m.handle == state.monitor.handle)
+                    .is_some_and(|idx| selected[idx])
+            })
+        }
+        .unwrap_or(false);
+        if !keep {
+            overlay::destroy_overlay(hwnd);
+            changed = true;
+        }
+        keep
+    });
+
+    // Create overlays for newly-selected monitors that have none yet.
+    for (idx, &monitor) in monitors.iter().enumerate() {
+        if !selected[idx] || have.contains(&monitor.handle) {
+            continue;
+        }
+        if let Ok(hwnd) = overlay::create_overlay(monitor) {
+            unsafe {
+                overlay::with_state(hwnd, |state| state.field.set_config(cfg));
+            }
+            overlays.push(hwnd);
+            changed = true;
+        }
+    }
+
+    changed
 }
 
 /// The efficient message/render loop.
@@ -144,7 +324,7 @@ fn create_overlays() -> Vec<HWND> {
 /// * Paused -> block in [`GetMessage`] (idle, ~0% CPU).
 /// * Snowing -> pace frames with [`MsgWaitForMultipleObjects`], sleeping until
 ///   either a message arrives or the next frame is due.
-fn run_loop(overlays: &mut Vec<HWND>) {
+fn run_loop(overlays: &mut Vec<HWND>, settings_rx: &Receiver<Settings>) {
     let timer = FrameTimer::new();
     let mut last_frame = Instant::now();
     let mut next_frame = Instant::now();
@@ -155,6 +335,13 @@ fn run_loop(overlays: &mut Vec<HWND>) {
     loop {
         if control(|c| c.quit) {
             break;
+        }
+
+        // Drain any settings the settings-window thread sent since last frame
+        // and apply them live. Non-blocking, so it never stalls the pacing.
+        if apply_pending_settings(overlays, settings_rx) {
+            last_scan = Instant::now() - RESCAN_INTERVAL;
+            windows.clear();
         }
 
         let running = control(|c| c.running);
@@ -226,15 +413,29 @@ fn run_loop(overlays: &mut Vec<HWND>) {
         // Current cursor position in virtual-desktop pixels.
         let cursor = current_cursor();
 
-        // Advance + render each monitor's field. A monitor whose foreground
-        // window is maximized or fullscreen is paused individually: its field
-        // is not stepped and its overlay is hidden, while other monitors keep
-        // animating. The overlay is shown again only after a fresh frame has
-        // been presented, so it never flashes stale snow.
-        for &hwnd in overlays.iter() {
-            let monitor = unsafe { overlay::with_state(hwnd, |state| state.monitor) };
-            let Some(monitor) = monitor else { continue };
-            if windows_scan::monitor_is_covered(&monitor) {
+        // Decide which overlays to pause this frame. First read each monitor's
+        // "covered by a fullscreen app" flag, then fold in the pause scope:
+        // under the default `ThatDisplay` only covered displays pause (today's
+        // behavior); under `AllDisplays` every overlay pauses when ANY display
+        // is covered. The pure decision lives in `config::overlays_hidden` and
+        // is host-tested.
+        let scope = control(|c| c.pause_scope);
+        let covered: Vec<bool> = overlays
+            .iter()
+            .map(|&hwnd| {
+                unsafe { overlay::with_state(hwnd, |state| state.monitor) }
+                    .map(|monitor| windows_scan::monitor_is_covered(&monitor))
+                    .unwrap_or(false)
+            })
+            .collect();
+        let hidden = config::overlays_hidden(scope, &covered);
+
+        // Advance + render each visible monitor's field; hide the paused ones.
+        // A hidden overlay's field is not stepped, so it freezes exactly where
+        // it was and resumes seamlessly. The overlay is shown again only after
+        // a fresh frame has been presented, so it never flashes stale snow.
+        for (&hwnd, &hide) in overlays.iter().zip(hidden.iter()) {
+            if hide {
                 overlay::set_visible(hwnd, false);
                 continue;
             }
@@ -289,40 +490,59 @@ fn advance_and_render(
 }
 
 /// Reconcile the overlays with a fresh monitor enumeration after a
-/// resolution / DPI / topology change.
+/// resolution / DPI / topology change, honoring the current display selection.
+///
+/// The display selection is index-based against the monitor enumeration order,
+/// so a topology change (a display added/removed/reordered) is exactly when the
+/// indices could map onto different monitors. This path therefore re-derives
+/// everything from the persisted [`Settings`] in `CONTROL` against the FRESH
+/// enumeration: it never assumes the order held since the settings window was
+/// opened. That is what keeps index-based selection coherent across
+/// re-enumeration — the single source of truth (the stored `Settings`) is
+/// re-evaluated here.
 ///
 /// When the monitor set still lines up with the existing overlays (same count,
-/// same monitor handles in order) each overlay is resized in place via
-/// [`overlay::resize_overlay`], which rescales its [`SnowField`] and renderer
-/// surface so accumulated snow is preserved across a resolution or DPI change.
-/// Only when the topology actually changed (a display added/removed, or handles
-/// reordered) does it fall back to a full teardown and recreate.
+/// same handles in order, and selection unchanged) each overlay is resized in
+/// place via [`overlay::resize_overlay`], preserving accumulated snow across a
+/// resolution or DPI change. Otherwise it falls back to [`reconcile_overlays`],
+/// which creates overlays only for currently-selected monitors and destroys the
+/// rest, preserving the piles of overlays that survive.
 fn rebuild_overlays(overlays: &mut Vec<HWND>) {
+    let settings = control(|c| c.settings.clone());
     let monitors = enumerate_monitors();
 
-    if can_resize_in_place(overlays, &monitors) {
+    if can_resize_in_place(overlays, &monitors, &settings) {
         for (&hwnd, &monitor) in overlays.iter().zip(monitors.iter()) {
             overlay::resize_overlay(hwnd, monitor);
         }
         return;
     }
 
-    // Topology changed: tear everything down and recreate from scratch.
-    for &hwnd in overlays.iter() {
-        overlay::destroy_overlay(hwnd);
-    }
-    overlays.clear();
-    *overlays = monitors
-        .into_iter()
-        .filter_map(|m| overlay::create_overlay(m).ok())
-        .collect();
+    // Topology changed (or the count/selection no longer lines up): reconcile
+    // against the fresh enumeration so only selected monitors keep an overlay.
+    // reconcile_overlays destroys unselected/vanished overlays and creates
+    // newly-selected ones, re-deriving the selection from the stored Settings.
+    reconcile_overlays(overlays, &settings);
 }
 
-/// True when every existing overlay maps one-to-one, in order, to a monitor in
-/// the fresh enumeration (same count and same `HMONITOR` handles). In that case
-/// the overlays can be resized in place instead of rebuilt, preserving piles.
-fn can_resize_in_place(overlays: &[HWND], monitors: &[crate::monitor::MonitorInfo]) -> bool {
+/// True when the overlays can be resized in place instead of rebuilt: every
+/// existing overlay maps one-to-one, in order, to a monitor in the fresh
+/// enumeration (same count and same `HMONITOR` handles) AND the current
+/// selection still covers exactly those monitors. The selection check matters
+/// because a resize-in-place would otherwise leave an overlay on a monitor the
+/// user has since deselected (or miss a newly-selected one), so when selection
+/// and the live monitor set do not agree we fall back to the reconcile path.
+fn can_resize_in_place(
+    overlays: &[HWND],
+    monitors: &[crate::monitor::MonitorInfo],
+    settings: &Settings,
+) -> bool {
     if overlays.len() != monitors.len() || overlays.is_empty() {
+        return false;
+    }
+    // Every monitor must be selected (so the one-to-one overlay set is exactly
+    // the selection); if any is unselected, reconcile instead.
+    if (0..monitors.len()).any(|i| !settings.displays.is_selected(i)) {
         return false;
     }
     overlays.iter().zip(monitors.iter()).all(|(&hwnd, monitor)| {
@@ -489,6 +709,63 @@ fn create_owner_window() -> Result<HWND> {
     }
 }
 
+/// Open the settings window on a dedicated thread, unless one is already open.
+///
+/// Called from the owner wndproc on the "Settings…" tray command, i.e. on the
+/// main UI thread. It snapshots the data the window needs (the current monitor
+/// enumeration and the persisted [`Settings`]), clones the `Settings` sender,
+/// sets the single-window guard, and spawns ONE `std::thread` that runs the
+/// Slint event loop in [`crate::settings_window::run`]. Only `Send` data
+/// crosses the boundary — [`MonitorInfo`] is `Copy`/`Send`, `Settings` is
+/// `Send`, and the `Sender`/`Arc` are `Send`; no Slint object or `HWND` does.
+/// The spawned thread clears the guard when its event loop returns.
+fn open_settings_window() {
+    // Grab the guard + a Sender. If a window is already open, do nothing.
+    let (guard, tx) = CONTROL.with(|c| {
+        let c = c.borrow();
+        (c.settings_open.clone(), c.settings_tx.clone())
+    });
+    let Some(tx) = tx else { return };
+    // Atomically claim the "open" slot; bail if another window holds it.
+    if guard
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+
+    // Snapshot the inputs on this thread. MonitorInfo holds a non-Send
+    // HMONITOR, so copy just the pixel bounds (Send) into PreviewMonitor; the
+    // picker only needs each monitor's relative position/size.
+    let monitors: Vec<crate::settings_window::PreviewMonitor> = enumerate_monitors()
+        .iter()
+        .map(|m| {
+            crate::settings_window::PreviewMonitor::from_bounds(
+                m.bounds.left,
+                m.bounds.top,
+                m.bounds.right,
+                m.bounds.bottom,
+            )
+        })
+        .collect();
+    // Seed the picker from what the engine is actually running (the stored,
+    // already-normalized settings), not a fresh re-read of disk. This keeps the
+    // picker, the live state, and the settings thread's "last applied" baseline
+    // in agreement, so opening settings and clicking Apply with no edits is a
+    // true no-op. Normalize again against this snapshot's monitor count for
+    // safety.
+    let current = control(|c| c.settings.clone()).normalized(monitors.len());
+
+    std::thread::spawn(move || {
+        // Runs Slint's own event loop; it does not touch CONTROL or any HWND.
+        // Errors (window creation / loop start) are non-fatal to the app.
+        let _ = crate::settings_window::run(monitors, current, tx);
+        // Event loop returned (OK / Cancel / window closed): free the slot so
+        // the next "Settings…" click can open a fresh window.
+        guard.store(false, Ordering::SeqCst);
+    });
+}
+
 /// Window procedure for the hidden tray owner window.
 ///
 /// Handles the tray callback (open the popup menu), the menu `WM_COMMAND`s
@@ -514,6 +791,9 @@ extern "system" fn owner_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                             let mut c = c.borrow_mut();
                             c.running = !c.running;
                         });
+                    }
+                    TrayCommand::Settings => {
+                        open_settings_window();
                     }
                     TrayCommand::Quit => {
                         CONTROL.with(|c| c.borrow_mut().quit = true);

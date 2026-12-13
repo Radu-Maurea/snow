@@ -12,8 +12,32 @@ path = "src/main.rs"
 # snow simulation. Kept outside the cfg(windows) target table on purpose so the
 # physics compiles and is unit-tested on the Linux host.
 fastrand = "2"
+# The settings/setter UI, compiled into this same native binary (no extra
+# runtime dependency). The .slint markup is compiled at build time by
+# slint-build (see build.rs) and included via slint::include_modules!(). Kept
+# unconditional (not under cfg(windows)) so the .slint compiles under host
+# `cargo check` too, matching the slinttest POC; the Rust code that USES these
+# generated types stays cfg(windows)-gated (the window only runs on Windows).
+# Pinned to =1.18.1: it is the version in the shared crate cache and the newest
+# slint that still builds with this toolchain's rustc 1.92 (1.19.x requires
+# rustc 1.95). Keep slint and slint-build on the same pinned version.
+slint = "=1.18.1"
+# Resolves the per-user config directory (%APPDATA%\snow on Windows) for the
+# persisted settings file. Path resolution is Windows-specific and
+# cfg(windows)-gated at the call site.
+directories = "6"
+# Persist the settings to config.toml. `serde` (derive) provides the
+# Serialize/Deserialize impls for the platform-independent config struct;
+# `toml` does the on-disk (de)serialization. The config logic is host-tested.
+serde = { version = "1", features = ["derive"] }
+toml = "1"
 
 [build-dependencies]
+# Compiles the Slint settings UI (ui/settings.slint) into the binary at build
+# time; the generated Rust is pulled in via slint::include_modules!(). Keeps
+# the settings screen part of the one native binary with no extra runtime dep.
+# Pinned to =1.18.1 for the same rustc-1.92 reason as the `slint` dependency.
+slint-build = "=1.18.1"
 # Compiles assets/app.rc and links the snowflake icon resource into snow.exe
 # (see build.rs). Uses the resource compiler on the host (llvm-windres for the
 # gnu Windows target); a no-op on non-Windows targets. The icon's own
