@@ -40,11 +40,11 @@ const BUCKET_PX: f32 = 8.0;
 
 /// Default low "dusting" cap for a pile, in pixels. Small on purpose so the
 /// accumulation reads as a thin dusting rather than a snowbank.
-const DEFAULT_DUSTING_CAP: f32 = 6.0;
+const DEFAULT_DUSTING_CAP: f32 = 11.0;
 
 /// Default growth rate, in pixels per second, at which a pile creeps toward
 /// [`Config::dusting_cap`] once its growth delay has elapsed.
-const DEFAULT_GROWTH_RATE: f32 = 3.0;
+const DEFAULT_GROWTH_RATE: f32 = 4.0;
 
 /// Default passive melt rate. Zero: piles persist until the cursor knocks them
 /// loose or their window shakes them off.
@@ -74,6 +74,24 @@ const TOP_CULL_MARGIN_PX: f32 = 20.0;
 /// back down. Strong enough that a flake reaches its own terminal speed
 /// ([`Snowflake::terminal_speed`]) almost immediately.
 const GRAVITY: f32 = 600.0;
+
+/// Most loose flakes (snow knocked off a pile or shaken off a window) that may
+/// be in flight at once. Loose snow does not count toward [`Config::density`],
+/// so it can never starve the snowfall; this cap bounds it instead.
+const MAX_DEBRIS: usize = 400;
+
+/// A pile must be at least this tall, in pixels, before the cursor knocks it
+/// loose. Stops a pile that is just starting to regrow from being turned into
+/// flakes over and over.
+const MIN_KNOCK_PX: f32 = 1.0;
+
+/// Seconds of motion assumed per cursor push. The overlay runs at a fixed
+/// 60 fps and calls [`SnowField::apply_cursor`] once per frame.
+const CURSOR_FRAME_S: f32 = 1.0 / 60.0;
+
+/// Chance that a newly spawned flake is drawn as a six-armed crystal rather
+/// than a soft round dot.
+const CRYSTAL_CHANCE: f32 = 0.12;
 
 /// Width, in buckets, of the rounded shoulder where a window-top pile tapers
 /// down toward each edge of the window. Only shapes the drawn crest; stored
@@ -138,6 +156,11 @@ pub struct Snowflake {
     /// one shared terminal speed they would fall in lockstep and the snow would
     /// come down in bands.
     pub terminal_speed: f32,
+    /// Loose snow knocked off a pile or shaken off a window, rather than part
+    /// of the snowfall. Counted against [`MAX_DEBRIS`], not the density.
+    pub debris: bool,
+    /// Drawn as a six-armed crystal instead of a round dot.
+    pub crystal: bool,
 }
 
 /// A top-level application window as the simulation sees it.
@@ -160,7 +183,14 @@ pub struct Window {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Renderable {
     /// A falling flake centered at `pos`. It is behind every window.
-    Flake { pos: Vec2, radius: f32 },
+    /// `crystal` flakes are drawn as a six-armed star turned by `angle`
+    /// radians; the rest are soft round dots.
+    Flake {
+        pos: Vec2,
+        radius: f32,
+        crystal: bool,
+        angle: f32,
+    },
     /// A settled snow pile covering one bucket: a horizontal span
     /// `[left, right)` whose top sits at `top_y` and whose base rests on
     /// `base_y`.
@@ -177,6 +207,13 @@ pub enum Renderable {
         right_top_y: f32,
         /// Number of frontmost windows drawn in front of this pile.
         behind: usize,
+        /// x of the surface this pile rests on (the window's left edge, or 0
+        /// for the floor). The renderer keys the crest's lumps off `x - anchor_x`
+        /// so they travel with a dragged window instead of shimmering.
+        anchor_x: f32,
+        /// Full height of a settled pile, in pixels, so the renderer can make
+        /// a thin, fresh dusting smoother than a full one.
+        full_height: f32,
     },
 }
 
@@ -262,6 +299,12 @@ pub struct SnowField {
     /// Per floor bucket: whether a flake is falling through that column this
     /// step. Piles only grow in columns where snow is actually coming down.
     falling_in_bucket: Vec<bool>,
+    /// Where the cursor is this frame and its radius, set by
+    /// [`apply_cursor`](SnowField::apply_cursor) and consumed by the next
+    /// [`step`](SnowField::step). No snow gathers where the cursor could knock
+    /// it loose, so a resting cursor cannot keep turning a regrowing pile into
+    /// a stream of flakes.
+    cursor: Option<(Vec2, f32)>,
     /// Elapsed simulation time, feeding the wind oscillation.
     time: f32,
     rng: fastrand::Rng,
@@ -283,6 +326,7 @@ impl SnowField {
             primed: false,
             snowing: false,
             falling_in_bucket: vec![false; buckets],
+            cursor: None,
             time: 0.0,
             rng: fastrand::Rng::new(),
         }
@@ -465,6 +509,10 @@ impl SnowField {
             radius,
             drift_phase: self.rng.f32() * std::f32::consts::TAU,
             terminal_speed: speed,
+            debris: false,
+            // Only the larger flakes (radius over 2, about 60% of them) can be
+            // crystals; scale the chance so CRYSTAL_CHANCE holds overall.
+            crystal: radius > 2.0 && self.rng.f32() < CRYSTAL_CHANCE / 0.6,
         };
         self.flakes.push(flake);
     }
@@ -474,18 +522,52 @@ impl SnowField {
         self.cfg.fall_speed.max(0.0) * (0.8 + self.rng.f32() * 0.4)
     }
 
-    /// Top up the active flake population toward `density`.
+    /// Number of snowfall (non-debris) flakes in flight.
+    fn snowfall_count(&self) -> usize {
+        self.flakes.iter().filter(|f| !f.debris).count()
+    }
+
+    /// Number of loose (debris) flakes in flight.
+    fn debris_count(&self) -> usize {
+        self.flakes.len() - self.snowfall_count()
+    }
+
+    /// Top up the snowfall toward `density`. Loose snow knocked off piles is
+    /// not counted, so it can never use up the budget and stop the snowfall.
     fn maintain_density(&mut self) {
-        while self.flakes.len() < self.cfg.density {
+        let mut have = self.snowfall_count();
+        while have < self.cfg.density {
             self.spawn_one();
+            have += 1;
         }
         self.primed = true;
+    }
+
+    /// Add a loose flake at `pos` moving with `vel`, unless [`MAX_DEBRIS`] are
+    /// already in flight. `debris` is the current loose-flake count, updated.
+    fn push_debris(&mut self, debris: &mut usize, pos: Vec2, vel: Vec2, radius: f32) {
+        if *debris >= MAX_DEBRIS {
+            return;
+        }
+        *debris += 1;
+        let drift_phase = self.rng.f32() * std::f32::consts::TAU;
+        let terminal_speed = self.random_fall_speed();
+        self.flakes.push(Snowflake {
+            pos,
+            vel,
+            radius,
+            drift_phase,
+            terminal_speed,
+            debris: true,
+            crystal: false,
+        });
     }
 
     /// Turn a window's snow into flakes that tumble off its top edge.
     fn shake_off(&mut self, snow: &WindowSnow) {
         let strength = self.cfg.shake_strength;
         let top = snow.rect.top as f32;
+        let mut debris = self.debris_count();
         for (i, &h) in snow.piles.iter().enumerate() {
             if h <= 0.0 {
                 continue;
@@ -500,14 +582,9 @@ impl SnowField {
             for _ in 0..count {
                 let vx = (self.rng.f32() * 2.0 - 1.0) * strength;
                 let vy = -self.rng.f32() * strength * 0.5;
-                let terminal_speed = self.random_fall_speed();
-                self.flakes.push(Snowflake {
-                    pos: Vec2::new(x + (self.rng.f32() - 0.5) * BUCKET_PX, top - h),
-                    vel: Vec2::new(vx, vy),
-                    radius: 1.5 + self.rng.f32(),
-                    drift_phase: self.rng.f32() * std::f32::consts::TAU,
-                    terminal_speed,
-                });
+                let pos = Vec2::new(x + (self.rng.f32() - 0.5) * BUCKET_PX, top - h);
+                let radius = 1.5 + self.rng.f32();
+                self.push_debris(&mut debris, pos, Vec2::new(vx, vy), radius);
             }
         }
     }
@@ -529,11 +606,24 @@ impl SnowField {
     fn grow_piles(&mut self, dt: f32) {
         let cap = self.cfg.dusting_cap.min(self.cfg.max_pile).max(0.0);
         let step = self.cfg.growth_rate.max(0.0) * dt;
+        let cursor = self.cursor;
+        // Whether the cursor could reach a pile in column `x` on a surface at
+        // `base`, at any height up to the cap. Snow does not gather there:
+        // otherwise a resting cursor would knock every fresh sliver loose
+        // again, frame after frame, and pour out an endless stream of flakes.
+        let near_cursor = move |x: f32, base: f32| {
+            cursor.is_some_and(|(c, r)| {
+                let dx = x - c.x;
+                let dy = c.y.clamp(base - cap, base) - c.y;
+                dx * dx + dy * dy <= r * r
+            })
+        };
 
         self.ground_elapsed += dt;
         let ground_ready = self.ground_elapsed >= self.growth_delay_for(self.floor);
-        for (h, &falling) in self.ground.iter_mut().zip(&self.falling_in_bucket) {
-            if self.snowing && ground_ready && falling && *h < cap {
+        for (b, (h, &falling)) in self.ground.iter_mut().zip(&self.falling_in_bucket).enumerate() {
+            let x = (b as f32 + 0.5) * BUCKET_PX;
+            if self.snowing && ground_ready && falling && *h < cap && !near_cursor(x, self.floor) {
                 *h = (*h + step).min(cap);
             }
         }
@@ -556,6 +646,7 @@ impl SnowField {
                     self.ground_bucket(x)
                         .is_some_and(|b| self.falling_in_bucket[b])
                         && self.top_visible(i, x)
+                        && !near_cursor(x, top)
                 })
                 .collect();
             for (h, grow) in self.windows[i].piles.iter_mut().zip(growing) {
@@ -605,6 +696,8 @@ impl SnowField {
         });
 
         self.grow_piles(dt);
+        // The cursor is reported afresh every frame it is on this monitor.
+        self.cursor = None;
 
         if self.cfg.melt_rate > 0.0 {
             let melt = self.cfg.melt_rate * dt;
@@ -620,27 +713,46 @@ impl SnowField {
 
     /// Scatter nearby snow away from the cursor: visible piles within `radius`
     /// are knocked loose into outward-moving flakes, and falling flakes within
-    /// `radius` are deflected. Snow hidden behind a window is left alone.
+    /// `radius` slide sideways around it. Snow hidden behind a window is left
+    /// alone. Call once per frame, before [`step`](SnowField::step).
     ///
-    /// `strength` scales the outward velocity imparted (pixels per second at the
-    /// cursor center, tapering to zero at the edge of the radius).
+    /// `strength` scales the push (pixels per second at the cursor center,
+    /// tapering to zero at the edge of the radius).
+    ///
+    /// Falling flakes are only ever pushed sideways, never up: the cursor acts
+    /// like a solid ball that snow flows around. An earlier version added
+    /// upward velocity every frame, which outweighed gravity above the cursor,
+    /// so flakes hovered there forever and piled up until they used up the
+    /// whole snowfall budget.
     pub fn apply_cursor(&mut self, cursor: Vec2, radius: f32, strength: f32) {
         if radius <= 0.0 {
             return;
         }
+        self.cursor = Some((cursor, radius));
         let r2 = radius * radius;
+        let width = self.width;
 
         for f in &mut self.flakes {
             let dx = f.pos.x - cursor.x;
             let dy = f.pos.y - cursor.y;
             let d2 = dx * dx + dy * dy;
-            if d2 <= r2 && d2 > 0.0 {
-                let d = d2.sqrt();
-                let falloff = 1.0 - d / radius;
-                f.vel.x += (dx / d) * strength * falloff;
-                f.vel.y += (dy / d) * strength * falloff;
-                f.pos.x += (dx / d) * strength * falloff * 0.016;
+            if d2 > r2 {
+                continue;
             }
+            let d = d2.sqrt();
+            let falloff = 1.0 - d / radius;
+            // Straight above or below the cursor, pick a side per flake.
+            let side = if dx.abs() > 0.01 {
+                dx.signum()
+            } else if f.drift_phase < std::f32::consts::PI {
+                -1.0
+            } else {
+                1.0
+            };
+            // At least a gentle nudge so a flake on the rim still slides off.
+            let push = strength * falloff.max(0.15);
+            f.vel.x = side * push;
+            f.pos.x = (f.pos.x + side * push * CURSOR_FRAME_S).clamp(0.0, width);
         }
 
         // The flung velocity for a pile surface at `(x, y)`, or `None` if it
@@ -657,10 +769,11 @@ impl SnowField {
         };
 
         let all = self.windows.len();
+        // (position, velocity, pile height knocked loose)
         let mut spawned = Vec::new();
         for b in 0..self.ground.len() {
             let h = self.ground[b];
-            if h <= 0.0 {
+            if h < MIN_KNOCK_PX {
                 continue;
             }
             let x = (b as f32 + 0.5) * BUCKET_PX;
@@ -669,14 +782,14 @@ impl SnowField {
                 continue;
             }
             if let Some(vel) = fling(x, y) {
-                spawned.push((Vec2::new(x, y), vel));
+                spawned.push((Vec2::new(x, y), vel, h));
                 self.ground[b] = 0.0;
             }
         }
         for i in 0..self.windows.len() {
             for k in 0..self.windows[i].piles.len() {
                 let h = self.windows[i].piles[k];
-                if h <= 0.0 {
+                if h < MIN_KNOCK_PX {
                     continue;
                 }
                 let x = self.windows[i].bucket_center_x(k);
@@ -685,22 +798,22 @@ impl SnowField {
                 }
                 let y = self.windows[i].rect.top as f32 - h;
                 if let Some(vel) = fling(x, y) {
-                    spawned.push((Vec2::new(x, y), vel));
+                    spawned.push((Vec2::new(x, y), vel, h));
                     self.windows[i].piles[k] = 0.0;
                 }
             }
         }
-        for (pos, vel) in spawned {
-            for _ in 0..2 {
-                let drift_phase = self.rng.f32() * std::f32::consts::TAU;
-                let terminal_speed = self.random_fall_speed();
-                self.flakes.push(Snowflake {
-                    pos,
-                    vel,
-                    radius: 2.0,
-                    drift_phase,
-                    terminal_speed,
-                });
+        let mut debris = self.debris_count();
+        for (pos, vel, h) in spawned {
+            // One flake per few pixels of snow, like a shaken-off pile.
+            for _ in 0..1 + (h / 4.0) as usize {
+                let jitter = Vec2::new(
+                    (self.rng.f32() - 0.5) * strength * 0.4,
+                    -self.rng.f32() * strength * 0.2,
+                );
+                let pos = Vec2::new(pos.x + (self.rng.f32() - 0.5) * BUCKET_PX, pos.y);
+                let radius = 1.5 + self.rng.f32();
+                self.push_debris(&mut debris, pos, Vec2::new(vel.x + jitter.x, vel.y + jitter.y), radius);
             }
         }
     }
@@ -710,10 +823,15 @@ impl SnowField {
     /// later items are drawn over earlier ones.
     pub fn renderables(&self) -> impl Iterator<Item = Renderable> + '_ {
         let all = self.windows.len();
-        let flakes = self.flakes.iter().map(|f| Renderable::Flake {
+        let time = self.time;
+        let flakes = self.flakes.iter().map(move |f| Renderable::Flake {
             pos: f.pos,
             radius: f.radius,
+            crystal: f.crystal,
+            // Each crystal turns slowly, in its own direction and phase.
+            angle: f.drift_phase + time * (f.drift_phase - std::f32::consts::PI) * 0.15,
         });
+        let full_height = self.cfg.dusting_cap.min(self.cfg.max_pile).max(1.0);
 
         let ground = (0..self.ground.len()).filter_map(move |b| {
             let h = self.ground[b];
@@ -735,6 +853,8 @@ impl SnowField {
                 left_top_y: neighbour(b.checked_sub(1)),
                 right_top_y: neighbour(Some(b + 1)),
                 behind: all,
+                anchor_x: 0.0,
+                full_height,
             })
         });
 
@@ -770,6 +890,8 @@ impl SnowField {
                         left_top_y: neighbour(k.checked_sub(1)),
                         right_top_y: neighbour(Some(k + 1)),
                         behind: i,
+                        anchor_x: w.rect.left as f32,
+                        full_height,
                     })
                 })
             });

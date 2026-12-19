@@ -28,6 +28,8 @@ fn drop_flake(field: &mut SnowField, x: f32, y: f32) {
         radius: 0.0,
         drift_phase: 0.0,
         terminal_speed: 90.0,
+        debris: false,
+        crystal: false,
     });
 }
 
@@ -336,6 +338,73 @@ fn cursor_deflects_a_nearby_falling_flake() {
     drop_flake(&mut field, 410.0, 300.0);
     field.apply_cursor(Vec2::new(400.0, 300.0), 35.0, 75.0);
     assert!(field.flakes[0].vel.x > 0.0, "pushed away from the cursor");
+    assert!(field.flakes[0].pos.x > 410.0, "slid sideways");
+    assert_eq!(field.flakes[0].vel.y, 90.0, "never pushed up");
+}
+
+/// Regression: a cursor resting right above a flake's path used to push it
+/// up harder than gravity pulled it down, so flakes hovered over the cursor
+/// forever.
+#[test]
+fn a_resting_cursor_does_not_trap_falling_flakes() {
+    let mut field = quiet_field(800.0, 600.0, 30);
+    for dx in [-3.0, 0.0, 0.0, 4.0] {
+        drop_flake(&mut field, 400.0 + dx, 200.0);
+    }
+    for _ in 0..60 * 20 {
+        field.apply_cursor(Vec2::new(400.0, 300.0), 35.0, 75.0);
+        field.step(1.0 / 60.0);
+    }
+    assert_eq!(field.active_count(), 0, "every flake got past the cursor");
+}
+
+/// Regression: a cursor resting just above a window pile used to knock each
+/// freshly regrown sliver loose every frame, pouring out flakes until they
+/// filled the whole snowfall budget and new snow stopped falling.
+#[test]
+fn a_resting_cursor_next_to_a_pile_does_not_stop_the_snowfall() {
+    let mut c = cfg();
+    c.density = 200;
+    let mut field = SnowField::new_seeded(800.0, 600.0, c, 31);
+    field.set_windows(&[window(W, 200, 300, 600, 500)]);
+    // Let a pile build up first.
+    for _ in 0..60 * 15 {
+        field.step(1.0 / 60.0);
+    }
+    assert!(field.window_pile_at(W, 400.0) > 0.0);
+
+    for _ in 0..60 * 60 {
+        field.apply_cursor(Vec2::new(400.0, 285.0), 35.0, 75.0);
+        field.step(1.0 / 60.0);
+        assert!(field.debris_count() <= MAX_DEBRIS);
+    }
+    // Within a few of the full budget (flakes that landed this step are
+    // replaced at the start of the next).
+    assert!(field.snowfall_count() >= 190, "snowfall keeps its full budget");
+    assert!(
+        field.debris_count() < 20,
+        "only a brief puff of loose snow, got {}",
+        field.debris_count()
+    );
+    // The cleared patch stays clear while the cursor is there...
+    assert!(field.window_pile_at(W, 400.0) < MIN_KNOCK_PX);
+    // ...and snow away from it keeps gathering.
+    assert!(field.window_pile_at(W, 250.0) > 0.0);
+    // Flakes are still arriving at the top of the screen.
+    assert!(field.flakes.iter().any(|f| !f.debris && f.pos.y < 100.0));
+}
+
+#[test]
+fn snow_regrows_where_the_cursor_was_once_it_leaves() {
+    let mut field = quiet_field(800.0, 600.0, 32);
+    field.set_windows(&[window(W, 200, 300, 600, 500)]);
+    grow(&mut field, 20.0, &[400.0]);
+    field.apply_cursor(Vec2::new(400.0, 290.0), 35.0, 75.0);
+    assert_eq!(field.window_pile_at(W, 400.0), 0.0);
+    // A frame without the cursor: it has moved away.
+    field.step(1.0 / 60.0);
+    grow(&mut field, 10.0, &[400.0]);
+    assert!(field.window_pile_at(W, 400.0) > 0.0);
 }
 
 // --- Persistence, melt, resize ------------------------------------------------
@@ -397,6 +466,8 @@ fn gravity_brings_an_upward_flung_flake_back_down() {
         radius: 2.0,
         drift_phase: 0.0,
         terminal_speed: 90.0,
+        debris: false,
+        crystal: false,
     });
     let mut min_y = 300.0f32;
     let mut turned = false;
@@ -423,6 +494,8 @@ fn falling_speed_settles_at_the_terminal_speed() {
         radius: 2.0,
         drift_phase: 0.0,
         terminal_speed: 90.0,
+        debris: false,
+        crystal: false,
     });
     for _ in 0..200 {
         field.step(0.02);
@@ -439,6 +512,8 @@ fn flakes_flung_above_the_screen_are_culled() {
         radius: 1.0,
         drift_phase: 0.0,
         terminal_speed: 90.0,
+        debris: false,
+        crystal: false,
     });
     field.step(0.01);
     assert_eq!(field.active_count(), 0);

@@ -251,16 +251,24 @@ impl Renderer {
         let all = self.windows.len();
         for item in field.renderables() {
             match item {
-                Renderable::Flake { pos, radius } => {
-                    let r = radius.max(0.5);
+                Renderable::Flake {
+                    pos,
+                    radius,
+                    crystal,
+                    angle,
+                } => {
+                    let r = flake_extent(radius, crystal);
                     select_clip(
                         &mut self.clip,
                         &self.windows[..all],
                         (pos.x - r, pos.y - r, pos.x + r + 1.0, pos.y + r + 1.0),
                     );
-                    self.drawn.push(draw_flake(
-                        buf, width, height, &self.clip, pos.x, pos.y, radius,
-                    ));
+                    let drawn = if crystal {
+                        draw_crystal(buf, width, height, &self.clip, pos.x, pos.y, r, angle)
+                    } else {
+                        draw_flake(buf, width, height, &self.clip, pos.x, pos.y, radius)
+                    };
+                    self.drawn.push(drawn);
                 }
                 Renderable::Pile {
                     left,
@@ -270,6 +278,8 @@ impl Renderer {
                     left_top_y,
                     right_top_y,
                     behind,
+                    anchor_x,
+                    full_height,
                 } => {
                     let crest = top_y.min(left_top_y).min(right_top_y) - PILE_UNEVENNESS_PX - 1.0;
                     select_clip(
@@ -288,6 +298,8 @@ impl Renderer {
                         base_y,
                         left_top_y,
                         right_top_y,
+                        anchor_x,
+                        full_height,
                     ));
                 }
             }
@@ -368,21 +380,47 @@ impl Drop for Renderer {
     }
 }
 
-/// Blend a single premultiplied white sample into `buf` at `(x, y)` with
-/// coverage `alpha` in `0..=1`, using source-over compositing so overlapping
-/// flakes build up smoothly.
+/// An unpremultiplied RGB colour.
+#[derive(Clone, Copy)]
+struct Rgb(f32, f32, f32);
+
+impl Rgb {
+    fn lerp(self, other: Rgb, t: f32) -> Rgb {
+        Rgb(
+            lerp(self.0, other.0, t),
+            lerp(self.1, other.1, t),
+            lerp(self.2, other.2, t),
+        )
+    }
+}
+
+/// Bright, faintly cool white for flakes and the crest of a pile.
+const SNOW_WHITE: Rgb = Rgb(250.0, 252.0, 255.0);
+
+/// Pale icy blue for crystals.
+const CRYSTAL_BLUE: Rgb = Rgb(214.0, 236.0, 255.0);
+
+/// Soft blue-lavender shade at the bottom of a pile, where it sits in its own
+/// shadow.
+const PILE_SHADE: Rgb = Rgb(190.0, 210.0, 240.0);
+
+/// Blend one sample of colour `rgb` into `buf` at `(x, y)` with coverage
+/// `alpha` in `0..=1`, using premultiplied source-over compositing so
+/// overlapping flakes build up smoothly.
 ///
 /// `buf` must be the current frame's pixel slice of exactly `width * height`
 /// entries (laid out row-major, top-down). Bounds are checked against
 /// `width`/`height`; the slice is never re-derived per call.
 #[inline]
-fn blend_white(
+#[allow(clippy::too_many_arguments)]
+fn blend(
     buf: &mut [Bgra],
     width: i32,
     height: i32,
     clip: &[Rect],
     x: i32,
     y: i32,
+    rgb: Rgb,
     alpha: f32,
 ) {
     if x < 0 || y < 0 || x >= width || y >= height {
@@ -403,22 +441,33 @@ fn blend_white(
     if idx >= buf.len() {
         return;
     }
-    // White premultiplied source: color == alpha channel == a*255.
-    let sa = (a * 255.0) as u32;
     let dst = buf[idx];
     // out = src + dst * (1 - src_a)   (premultiplied source-over)
-    let inv = 255 - sa;
-    let blend = |d: u8| -> u8 { (sa + (d as u32) * inv / 255).min(255) as u8 };
+    let inv = 1.0 - a;
+    let over = |s: f32, d: u8| -> u8 { (s * a + d as f32 * inv).round().min(255.0) as u8 };
     buf[idx] = Bgra {
-        b: blend(dst.b),
-        g: blend(dst.g),
-        r: blend(dst.r),
-        a: blend(dst.a),
+        b: over(rgb.2, dst.b),
+        g: over(rgb.1, dst.g),
+        r: over(rgb.0, dst.r),
+        a: over(255.0, dst.a),
     };
 }
 
-/// Draw a soft white flake into `buf`: a filled circle with a radial alpha
-/// falloff so edges are anti-aliased rather than hard.
+/// Half the size, in pixels, of the box a flake of `radius` draws into.
+fn flake_extent(radius: f32, crystal: bool) -> f32 {
+    let r = radius.max(0.5);
+    if crystal {
+        r * 2.2 + 1.0
+    } else {
+        r * FLAKE_GLOW
+    }
+}
+
+/// How far, as a multiple of a round flake's radius, its soft glow reaches.
+const FLAKE_GLOW: f32 = 1.6;
+
+/// Draw a round flake into `buf`: a bright core inside `radius` with a faint
+/// glow fading out to [`FLAKE_GLOW`] times the radius.
 fn draw_flake(
     buf: &mut [Bgra],
     width: i32,
@@ -429,20 +478,83 @@ fn draw_flake(
     radius: f32,
 ) -> PixelBox {
     let r = radius.max(0.5);
-    let min_x = (cx - r).floor() as i32;
-    let max_x = (cx + r).ceil() as i32;
-    let min_y = (cy - r).floor() as i32;
-    let max_y = (cy + r).ceil() as i32;
-    let r2 = r * r;
+    let reach = r * FLAKE_GLOW;
+    let min_x = (cx - reach).floor() as i32;
+    let max_x = (cx + reach).ceil() as i32;
+    let min_y = (cy - reach).floor() as i32;
+    let max_y = (cy + reach).ceil() as i32;
     for y in min_y..=max_y {
         for x in min_x..=max_x {
             let dx = x as f32 + 0.5 - cx;
             let dy = y as f32 + 0.5 - cy;
-            let d2 = dx * dx + dy * dy;
-            if d2 <= r2 {
-                // Soft falloff: opaque core fading to zero at the rim.
-                let a = 1.0 - (d2 / r2).sqrt();
-                blend_white(buf, width, height, clip, x, y, a * 0.9);
+            let d = (dx * dx + dy * dy).sqrt();
+            let a = if d <= r {
+                // Solid core with an anti-aliased rim.
+                0.95 - 0.35 * smoothstep(r * 0.4, r, d)
+            } else if d <= reach {
+                // Glow: from the rim's alpha down to nothing.
+                0.6 * (1.0 - smoothstep(r, reach, d)).powi(2)
+            } else {
+                continue;
+            };
+            blend(buf, width, height, clip, x, y, SNOW_WHITE, a);
+        }
+    }
+    PixelBox {
+        x0: min_x,
+        y0: min_y,
+        x1: max_x + 1,
+        y1: max_y + 1,
+    }
+}
+
+/// Draw a six-armed snow crystal of half-size `reach` turned by `angle`
+/// radians: three anti-aliased bars through the centre, tapering toward their
+/// tips, with a small bright hub.
+#[allow(clippy::too_many_arguments)]
+fn draw_crystal(
+    buf: &mut [Bgra],
+    width: i32,
+    height: i32,
+    clip: &[Rect],
+    cx: f32,
+    cy: f32,
+    reach: f32,
+    angle: f32,
+) -> PixelBox {
+    let min_x = (cx - reach).floor() as i32;
+    let max_x = (cx + reach).ceil() as i32;
+    let min_y = (cy - reach).floor() as i32;
+    let max_y = (cy + reach).ceil() as i32;
+    let arm = reach - 1.0;
+    let axes: [(f32, f32); 3] = std::array::from_fn(|i| {
+        let a = angle + i as f32 * std::f32::consts::FRAC_PI_3;
+        (a.cos(), a.sin())
+    });
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d > reach {
+                continue;
+            }
+            // Coverage of the nearest arm: distance across the bar, faded
+            // toward the tip.
+            let mut a: f32 = 0.0;
+            for &(ux, uy) in &axes {
+                let along = (dx * ux + dy * uy).abs();
+                let across = (dx * uy - dy * ux).abs();
+                let half_width = 0.75 * (1.0 - 0.5 * (along / arm).min(1.0));
+                let cover = (half_width + 0.5 - across).clamp(0.0, 1.0)
+                    * (1.0 - smoothstep(arm * 0.7, arm + 0.5, along));
+                a = a.max(cover);
+            }
+            // Bright hub.
+            a = a.max(1.0 - smoothstep(0.6, 1.6, d));
+            if a > 0.0 {
+                let rgb = SNOW_WHITE.lerp(CRYSTAL_BLUE, (d / arm).min(1.0));
+                blend(buf, width, height, clip, x, y, rgb, a * 0.95);
             }
         }
     }
@@ -458,12 +570,16 @@ fn draw_flake(
 /// to a pile crest. Deliberately sub-pixel-ish (about one pixel) so the dusting
 /// still reads as a smooth, thin surface rather than a noisy snowbank. Set to
 /// `0.0` to render a perfectly smooth crest.
-const PILE_UNEVENNESS_PX: f32 = 1.0;
+const PILE_UNEVENNESS_PX: f32 = 2.5;
 
-/// Near-opaque white used for the solid body of a pile.
-const PILE_BODY_ALPHA: f32 = 0.9;
+/// Opacity of the solid body of a pile.
+const PILE_BODY_ALPHA: f32 = 0.97;
 
-/// Draw a settled pile span into `buf` as a near-opaque white surface whose top
+/// Depth, in pixels, of the bright band along the crest of a pile before the
+/// colour starts shading toward [`PILE_SHADE`].
+const PILE_HIGHLIGHT_PX: f32 = 2.0;
+
+/// Draw a settled pile span into `buf` as a shaded snow surface whose top
 /// is continuous across bucket seams and softly anti-aliased.
 ///
 /// # Approach: neighbour-interpolated crest with sub-pixel top coverage
@@ -497,6 +613,8 @@ fn draw_pile(
     base_y: f32,
     left_top_y: f32,
     right_top_y: f32,
+    anchor_x: f32,
+    full_height: f32,
 ) -> Option<PixelBox> {
     let x0 = left.floor() as i32;
     let x1 = right.ceil() as i32;
@@ -527,9 +645,12 @@ fn draw_pile(
             lerp(top_y, right_top_y, t)
         };
 
-        // Gentle deterministic unevenness: a smooth sub-pixel wobble keyed off
-        // the absolute column so it is stable frame to frame and seam-free.
-        let surface = surface + pile_wobble(px);
+        // Soft lumps, keyed off the column within the surface so they are
+        // stable frame to frame, seam-free and move with the window. A thin,
+        // fresh dusting is smoother; lumps grow in as the pile fills out.
+        let depth = (base_y - surface).max(0.0);
+        let lumpiness = (depth / full_height.max(1.0)).min(1.0);
+        let surface = surface + pile_wobble(px - anchor_x) * lumpiness;
 
         // Keep the crest on-screen and never below the base.
         let surface = surface.clamp(0.0, base_y);
@@ -542,11 +663,15 @@ fn draw_pile(
         let top_row = surface.floor() as i32;
         min_row = min_row.min(top_row);
         let coverage = 1.0 - (surface - surface.floor());
-        blend_white(buf, width, height, clip, x, top_row, coverage * PILE_BODY_ALPHA);
+        blend(buf, width, height, clip, x, top_row, SNOW_WHITE, coverage * PILE_BODY_ALPHA);
 
-        // Solid near-opaque body from the next row down to the base.
+        // Solid body from the next row down to the base: bright along the
+        // crest, shading to a soft icy blue toward the bottom.
+        let body = (base_y - surface - PILE_HIGHLIGHT_PX).max(1.0);
         for y in top_row + 1..y_end {
-            blend_white(buf, width, height, clip, x, y, PILE_BODY_ALPHA);
+            let t = ((y as f32 + 0.5 - surface - PILE_HIGHLIGHT_PX) / body).clamp(0.0, 1.0);
+            let rgb = SNOW_WHITE.lerp(PILE_SHADE, t * t * 0.85);
+            blend(buf, width, height, clip, x, y, rgb, PILE_BODY_ALPHA);
         }
     }
     (min_row < y_end).then_some(PixelBox {
@@ -571,15 +696,23 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// Small deterministic surface wobble for column `px`, in pixels, peaking at
-/// [`PILE_UNEVENNESS_PX`]. Sum of two incommensurate sines so the crest is
-/// gently irregular without an obvious repeat, and continuous across seams
-/// (it depends only on the absolute column, not the bucket).
+/// Deterministic lumps for column `u` (pixels from the surface's left edge),
+/// in pixels, peaking at about [`PILE_UNEVENNESS_PX`]. Three incommensurate
+/// sines give soft, irregular mounds without an obvious repeat; it depends
+/// only on the column, so it is continuous across bucket seams and travels
+/// with a dragged window.
 #[inline]
-fn pile_wobble(px: f32) -> f32 {
+fn pile_wobble(u: f32) -> f32 {
     if PILE_UNEVENNESS_PX == 0.0 {
         return 0.0;
     }
-    let w = (px * 0.17).sin() * 0.6 + (px * 0.07 + 1.3).sin() * 0.4;
+    let w = (u * 0.21).sin() * 0.5 + (u * 0.083 + 1.3).sin() * 0.35 + (u * 0.47 + 0.7).sin() * 0.15;
     w * PILE_UNEVENNESS_PX
+}
+
+/// Hermite smoothstep of `x` between `e0` and `e1`.
+#[inline]
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }

@@ -1,14 +1,16 @@
-// snow settings window — a cozy log-cabin themed setter screen.
+// snow settings window — a cozy Christmas-night themed setter screen.
 //
-// THEME: a warm log-cabin interior. Horizontal "log" wood walls, a glowing
-// fireplace, and a dark window pane where snow falls outside. The settings
-// controls (intensity, display picker, pause scope) are integrated into the
-// decor as warm wooden panels. The whole look is built purely from Slint
-// primitives/gradients — NO external image files — so it ships inside the one
-// native binary.
+// THEME: a deep evergreen winter night. Snow drifts down behind everything, a
+// string of twinkling fairy lights hangs across the top, a little decorated
+// tree sits by the title, and each settings card wears a cap of fresh snow.
+// Accents are cranberry red (selection) and candle gold (primary action).
+// Built purely from Slint primitives, paths and gradients — NO external image
+// files — so it ships inside the one native binary. The gentle motion (falling
+// snow, twinkling bulbs) is driven by animation-tick() and only runs while the
+// settings window is open.
 //
 // All visual values (colors, spacing, radii, fonts) live in `global Theme`
-// below so the user can iterate the look on Windows without touching layout.
+// below so the look can be iterated without touching layout.
 //
 // RUST INTERFACE (stable names the Rust side in src/settings_window.rs binds):
 //   in-out property <int> intensity         0=Low 1=Medium 2=High 3=Max
@@ -16,6 +18,9 @@
 //   in property <[DisplayRect]> displays     per-monitor layout + selection
 //   callback toggle_display(int)             toggle selection of a display index
 //   callback select_all_displays()           select every display
+//   callback apply()                         persist + live-apply, keep open
+//   callback ok()                            persist + live-apply, then close
+//   callback cancel()                        discard, then close
 //
 // EMPTY-SELECTION BEHAVIOR: the picker lets you toggle displays freely, down to
 // zero selected. Rather than block the last click (which feels broken), an
@@ -23,9 +28,7 @@
 // DisplaySelection::from_selected_indices collapses both "all selected" and
 // "none selected" to All, so the app can never end up with zero overlays and no
 // snow. See src/config.rs and src/settings_window.rs::selection_from_model.
-//   callback apply()                         persist + live-apply, keep open
-//   callback ok()                            persist + live-apply, then close
-//   callback cancel()                        discard, then close
+//
 // The display rectangles are given in NORMALIZED preview coordinates (x,y,w,h
 // in 0..1 of the preview area), computed by Rust from the real monitor bounds
 // so their relative positions/sizes match the Windows Display-settings view.
@@ -44,201 +47,400 @@ export struct DisplayRect {
 
 // Every tunable look value in one place. Edit here to re-theme.
 export global Theme {
-    // --- Wood walls / logs ---
-    out property <color> wood_dark: #3a2518;
-    out property <color> wood_mid: #5a3a22;
-    out property <color> wood_light: #6e4a2c;
-    out property <color> log_line: #2a180e;
-    // --- Fireplace glow ---
-    out property <color> fire_core: #ffd27a;
-    out property <color> fire_mid: #ff8a3d;
-    out property <color> fire_edge: #7a2d10;
-    // --- Night window (snow outside) ---
-    out property <color> night_top: #0e1626;
-    out property <color> night_bottom: #1b2a44;
-    out property <color> snow_dot: #eef4ff;
-    out property <color> pane_frame: #43301d;
-    // --- Panels the controls sit on ---
-    out property <color> panel_bg: #4a321d;
-    out property <color> panel_bg_warm: #52361f;
-    out property <color> panel_border: #2a180e;
+    // --- Night backdrop: deep evergreen ---
+    out property <color> night_top: #0c2019;
+    out property <color> night_bottom: #163a2b;
+    // --- Cards ---
+    out property <color> card_bg: #0a1d16cc;
+    out property <color> card_border: #c9a24a66;
+    // --- Snow ---
+    out property <color> snow: #fbfdff;
+    out property <color> snow_shade: #dfe8f2;
+    // --- Christmas accents ---
+    out property <color> cranberry: #b3242f;
+    out property <color> cranberry_hi: #d9454c;
+    out property <color> cranberry_lo: #7e1820;
+    out property <color> gold: #e9b949;
+    out property <color> gold_hi: #ffd978;
+    out property <color> gold_lo: #b8862a;
+    out property <color> pine: #1f6b45;
+    out property <color> pine_hi: #2f8a5a;
+    out property <color> pine_lo: #134a2f;
+    out property <color> bulb_blue: #5aa9ff;
+    // --- Controls (unselected) ---
+    out property <color> ctl_bg: #1c4433;
+    out property <color> ctl_bg_hover: #255a43;
+    out property <color> ctl_border: #2f6a50;
     // --- Text ---
-    out property <color> text_main: #f7ecd9;
-    out property <color> text_dim: #c9b79a;
-    out property <color> text_on_accent: #2a180e;
-    // --- Accent (selected / primary button): warm amber firelight ---
-    out property <color> accent: #e8912f;
-    out property <color> accent_hi: #ffb24d;
-    out property <color> accent_lo: #b96a1c;
-    // --- Buttons (neutral) ---
-    out property <color> btn_bg: #5a3a22;
-    out property <color> btn_bg_hover: #6e4a2c;
+    out property <color> text_main: #fbf3e4;
+    out property <color> text_dim: #bcd3c3;
+    out property <color> text_gold: #f0cf7a;
+    out property <color> text_on_gold: #1a2e22;
+    // --- Display picker ---
+    out property <color> sky_top: #08142a;
+    out property <color> sky_bottom: #15284a;
+    out property <color> pane_off: #24344f;
+    out property <color> pane_off_border: #5d6f8c;
     // --- Geometry ---
-    out property <length> radius: 8px;
-    out property <length> radius_sm: 5px;
-    out property <length> pad: 16px;
-    out property <length> gap: 12px;
+    out property <length> radius: 14px;
+    out property <length> radius_sm: 9px;
+    out property <length> pad: 18px;
+    out property <length> gap: 14px;
     // --- Fonts ---
-    out property <length> font_title: 20px;
-    out property <length> font_label: 14px;
+    out property <string> font_display: "Georgia";
+    out property <length> font_title: 30px;
+    out property <length> font_label: 15px;
     out property <length> font_body: 13px;
 }
 
-// A horizontal "log wall" background built from stacked gradient bands with
-// thin dark seams, evoking stacked logs. Purely decorative.
-component LogWall inherits Rectangle {
-    background: @linear-gradient(0deg, Theme.wood_dark 0%, Theme.wood_mid 50%, Theme.wood_light 100%);
-    // Seam lines between logs.
-    for row in 6: Rectangle {
-        x: 0;
-        y: parent.height / 6 * row;
-        width: parent.width;
-        height: 2px;
-        background: Theme.log_line;
-        opacity: 0.5;
+// Seconds since the window opened, as a plain float, for the ambient motion.
+global Clock {
+    out property <float> t: animation-tick() / 1ms / 1000;
+}
+
+// Softly falling snow across the whole window. Each flake falls at its own
+// speed and sways sideways; positions wrap so the snowfall never ends.
+component SnowFall inherits Rectangle {
+    clip: true;
+    property <float> wf: self.width / 1px;
+    property <float> hf: self.height / 1px;
+    for f in [
+        {x: 0.04, o: 0.10, s: 18, r: 1.6, a: 0.55}, {x: 0.11, o: 0.62, s: 26, r: 2.2, a: 0.75},
+        {x: 0.17, o: 0.33, s: 14, r: 1.2, a: 0.45}, {x: 0.23, o: 0.85, s: 22, r: 2.0, a: 0.70},
+        {x: 0.29, o: 0.47, s: 16, r: 1.4, a: 0.50}, {x: 0.35, o: 0.05, s: 30, r: 2.6, a: 0.80},
+        {x: 0.41, o: 0.71, s: 12, r: 1.1, a: 0.40}, {x: 0.47, o: 0.26, s: 20, r: 1.8, a: 0.65},
+        {x: 0.53, o: 0.93, s: 24, r: 2.1, a: 0.70}, {x: 0.59, o: 0.40, s: 15, r: 1.3, a: 0.45},
+        {x: 0.65, o: 0.15, s: 28, r: 2.4, a: 0.80}, {x: 0.71, o: 0.58, s: 17, r: 1.5, a: 0.55},
+        {x: 0.77, o: 0.80, s: 13, r: 1.2, a: 0.40}, {x: 0.83, o: 0.36, s: 25, r: 2.2, a: 0.75},
+        {x: 0.89, o: 0.68, s: 19, r: 1.7, a: 0.60}, {x: 0.95, o: 0.21, s: 23, r: 2.0, a: 0.70},
+        {x: 0.08, o: 0.44, s: 11, r: 1.0, a: 0.35}, {x: 0.20, o: 0.12, s: 21, r: 1.9, a: 0.65},
+        {x: 0.32, o: 0.77, s: 16, r: 1.4, a: 0.50}, {x: 0.44, o: 0.52, s: 27, r: 2.3, a: 0.75},
+        {x: 0.56, o: 0.03, s: 12, r: 1.1, a: 0.40}, {x: 0.68, o: 0.90, s: 22, r: 1.9, a: 0.65},
+        {x: 0.80, o: 0.29, s: 15, r: 1.3, a: 0.45}, {x: 0.92, o: 0.55, s: 29, r: 2.5, a: 0.80},
+        {x: 0.14, o: 0.97, s: 17, r: 1.5, a: 0.55}, {x: 0.38, o: 0.18, s: 13, r: 1.2, a: 0.40},
+        {x: 0.62, o: 0.66, s: 20, r: 1.8, a: 0.60}, {x: 0.86, o: 0.09, s: 18, r: 1.6, a: 0.55},
+    ]: Rectangle {
+        x: (f.x * root.wf + sin((Clock.t * 40 + f.o * 360) * 1deg) * 10) * 1px;
+        y: (mod(Clock.t * f.s + f.o * (root.hf + 20), root.hf + 20) - 10) * 1px;
+        width: f.r * 2px;
+        height: f.r * 2px;
+        border-radius: f.r * 1px;
+        background: Theme.snow;
+        opacity: f.a;
     }
 }
 
-// The fireplace: a soft radial firelight glow with flame-colored bands and a
-// stone-dark hearth. Decorative; anchors the cozy mood in the header.
-component Fireplace inherits Rectangle {
-    background: Theme.fire_edge;
-    border-radius: Theme.radius;
-    clip: true;
-    // Flame body: warm vertical gradient.
-    Rectangle {
-        x: parent.width * 0.2;
-        width: parent.width * 0.6;
-        y: parent.height * 0.25;
-        height: parent.height * 0.7;
-        border-radius: self.width / 2;
-        background: @linear-gradient(0deg, Theme.fire_mid 0%, Theme.fire_core 100%);
+// A swagged string of fairy lights. The wire is three gentle swags; bulbs sit
+// on the curve (precomputed points of the quadratic swags) and twinkle out of
+// phase with each other.
+component FairyLights inherits Rectangle {
+    height: 40px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 300;
+        viewbox-height: 40;
+        commands: "M 0 6 Q 50 34 100 6 Q 150 34 200 6 Q 250 34 300 6";
+        stroke: #0a140f;
+        stroke-width: 2px;
     }
-    // Inner hot core.
-    Rectangle {
-        x: parent.width * 0.38;
-        width: parent.width * 0.24;
-        y: parent.height * 0.45;
-        height: parent.height * 0.5;
-        border-radius: self.width / 2;
-        background: Theme.fire_core;
-        opacity: 0.9;
-    }
-}
-
-// The night window: dark sky gradient with little white snow dots, framed in
-// wood. Reinforces "snow falling outside the window".
-component NightWindow inherits Rectangle {
-    background: Theme.pane_frame;
-    border-radius: Theme.radius_sm;
-    clip: true;
-    Rectangle {
-        x: 4px; y: 4px;
-        width: parent.width - 8px;
-        height: parent.height - 8px;
-        border-radius: 2px;
-        clip: true;
-        background: @linear-gradient(180deg, Theme.night_top 0%, Theme.night_bottom 100%);
-        // A scatter of snow dots. Fixed positions (decorative, not animated in
-        // the setter screen); the live snow is the actual overlay.
-        for p in [
-            {x: 0.12, y: 0.18, r: 2px}, {x: 0.34, y: 0.42, r: 1.5px},
-            {x: 0.58, y: 0.12, r: 2.5px}, {x: 0.78, y: 0.36, r: 1.5px},
-            {x: 0.22, y: 0.66, r: 2px}, {x: 0.48, y: 0.78, r: 1.5px},
-            {x: 0.7, y: 0.64, r: 2px}, {x: 0.88, y: 0.82, r: 1.5px},
-            {x: 0.16, y: 0.9, r: 1.5px}, {x: 0.62, y: 0.9, r: 2px},
-        ]: Rectangle {
-            x: parent.width * p.x;
-            y: parent.height * p.y;
-            width: p.r * 2;
-            height: p.r * 2;
-            border-radius: p.r;
-            background: Theme.snow_dot;
-            opacity: 0.85;
+    for b[i] in [
+        {x: 12.5, y: 12.1}, {x: 37.5, y: 19.1}, {x: 62.5, y: 19.1}, {x: 87.5, y: 12.1},
+        {x: 112.5, y: 12.1}, {x: 137.5, y: 19.1}, {x: 162.5, y: 19.1}, {x: 187.5, y: 12.1},
+        {x: 212.5, y: 12.1}, {x: 237.5, y: 19.1}, {x: 262.5, y: 19.1}, {x: 287.5, y: 12.1},
+    ]: Rectangle {
+        property <color> tint: mod(i, 4) == 0 ? Theme.cranberry_hi
+            : mod(i, 4) == 1 ? Theme.gold_hi
+            : mod(i, 4) == 2 ? #4fd17f
+            : Theme.bulb_blue;
+        property <float> glow: 0.55 + 0.45 * sin((Clock.t * 110 + i * 77) * 1deg);
+        x: root.width * b.x / 300 - 5px;
+        y: root.height * b.y / 40 - 1px;
+        width: 10px;
+        height: 18px;
+        // Little dark socket cap.
+        Rectangle {
+            x: 2.5px;
+            y: 0;
+            width: 5px;
+            height: 5px;
+            border-radius: 1px;
+            background: #2a2a22;
+        }
+        // The glowing bulb.
+        Rectangle {
+            x: 0;
+            y: 4px;
+            width: 10px;
+            height: 13px;
+            border-radius: 5px;
+            background: parent.tint;
+            opacity: 0.45 + 0.55 * parent.glow;
+            drop-shadow-color: parent.tint;
+            drop-shadow-blur: 4px + 8px * parent.glow;
         }
     }
 }
 
-// A warm wooden panel that groups a control under a title.
-component Panel inherits Rectangle {
+// A little decorated Christmas tree with a glowing star and twinkling baubles.
+component ChristmasTree inherits Rectangle {
+    width: 84px;
+    height: 104px;
+    // Trunk.
+    Rectangle {
+        x: parent.width / 2 - 7px;
+        y: parent.height - 16px;
+        width: 14px;
+        height: 14px;
+        border-radius: 2px;
+        background: #5a3a22;
+    }
+    // Three tiers of branches, back to front.
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 84;
+        viewbox-height: 104;
+        fill: Theme.pine_lo;
+        commands: "M 42 46 L 80 90 L 4 90 Z";
+    }
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 84;
+        viewbox-height: 104;
+        fill: Theme.pine;
+        commands: "M 42 28 L 72 68 L 12 68 Z";
+    }
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 84;
+        viewbox-height: 104;
+        fill: Theme.pine_hi;
+        commands: "M 42 12 L 62 46 L 22 46 Z";
+    }
+    // Snow resting on the branch tips.
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 84;
+        viewbox-height: 104;
+        fill: Theme.snow;
+        opacity: 0.9;
+        commands: "M 4 90 Q 20 84 34 89 Q 48 84 62 89 Q 72 84 80 90 Z M 12 68 Q 26 63 40 67 Q 56 62 72 68 Z M 22 46 Q 32 42 42 45 Q 52 41 62 46 Z";
+    }
+    // Baubles.
+    for o[i] in [
+        {x: 32, y: 40, c: 0}, {x: 50, y: 56, c: 1}, {x: 24, y: 62, c: 2},
+        {x: 56, y: 80, c: 0}, {x: 36, y: 78, c: 1}, {x: 16, y: 84, c: 3},
+        {x: 66, y: 64, c: 3},
+    ]: Rectangle {
+        property <float> glow: 0.6 + 0.4 * sin((Clock.t * 90 + i * 113) * 1deg);
+        property <color> tint: o.c == 0 ? Theme.cranberry_hi
+            : o.c == 1 ? Theme.gold_hi
+            : o.c == 2 ? Theme.bulb_blue
+            : #f4f4f4;
+        x: root.width * o.x / 84 - 3.5px;
+        y: root.height * o.y / 104 - 3.5px;
+        width: 7px;
+        height: 7px;
+        border-radius: 3.5px;
+        background: tint;
+        opacity: glow;
+        drop-shadow-color: tint;
+        drop-shadow-blur: 5px * glow;
+    }
+    // Star on top.
+    Path {
+        property <float> glow: 0.75 + 0.25 * sin(Clock.t * 70 * 1deg);
+        x: parent.width / 2 - 11px;
+        y: 0;
+        width: 22px;
+        height: 22px;
+        viewbox-width: 22;
+        viewbox-height: 22;
+        fill: Theme.gold_hi;
+        opacity: glow;
+        commands: "M 11 0 L 13.6 7.4 L 21.5 7.6 L 15.2 12.4 L 17.5 20 L 11 15.5 L 4.5 20 L 6.8 12.4 L 0.5 7.6 L 8.4 7.4 Z";
+    }
+}
+
+// A lumpy cap of fresh snow resting on top of a card or a picker pane, made
+// of overlapping soft mounds, so it stretches to any width.
+component SnowCap inherits Rectangle {
+    in property <float> scale: 1.0;
+    height: 16px * scale;
+    // Shaded underside, peeking out below the mounds for depth.
+    Rectangle {
+        y: 7px * root.scale;
+        width: 100%;
+        height: 8px * root.scale;
+        border-radius: 4px * root.scale;
+        background: Theme.snow_shade;
+    }
+    for m in [
+        {x: 0.00, w: 0.14, y: 5, h: 11}, {x: 0.09, w: 0.17, y: 2, h: 13},
+        {x: 0.22, w: 0.15, y: 4, h: 12}, {x: 0.33, w: 0.18, y: 1, h: 14},
+        {x: 0.47, w: 0.15, y: 3, h: 12}, {x: 0.58, w: 0.17, y: 0, h: 15},
+        {x: 0.72, w: 0.15, y: 3, h: 12}, {x: 0.84, w: 0.16, y: 5, h: 11},
+    ]: Rectangle {
+        x: root.width * m.x;
+        y: m.y * 1px * root.scale;
+        width: root.width * m.w;
+        height: m.h * 1px * root.scale;
+        border-radius: self.height / 2;
+        background: Theme.snow;
+    }
+}
+
+// A frosted evergreen card that groups a control under a title, with snow
+// piled along its top edge.
+component Card inherits Rectangle {
     in property <string> title;
-    background: Theme.panel_bg_warm;
-    border-color: Theme.panel_border;
+    in property <string> hint;
+    background: Theme.card_bg;
+    border-color: Theme.card_border;
     border-width: 1px;
     border-radius: Theme.radius;
     VerticalLayout {
         padding: Theme.pad;
-        spacing: Theme.gap;
-        Text {
-            text: root.title;
-            color: Theme.text_dim;
-            font-size: Theme.font_label;
-            font-weight: 700;
+        padding-top: Theme.pad + 4px;
+        spacing: 10px;
+        HorizontalLayout {
+            spacing: 8px;
+            Text {
+                text: root.title;
+                color: Theme.text_gold;
+                font-family: Theme.font_display;
+                font-size: Theme.font_label;
+                font-weight: 700;
+                vertical-alignment: center;
+            }
+            Text {
+                text: root.hint;
+                color: Theme.text_dim;
+                font-size: 12px;
+                vertical-alignment: center;
+                horizontal-stretch: 1;
+                overflow: elide;
+            }
         }
         @children
     }
+    SnowCap {
+        x: 8px;
+        y: -8px;
+        width: root.width - 16px;
+    }
 }
 
-// A segmented-button option used for intensity and pause-scope. Highlights
-// when `selected`; reports clicks via `clicked`.
-component Segment inherits Rectangle {
+// A pill-shaped option used for intensity and pause-scope. Cranberry with a
+// gold rim when `selected`; reports clicks via `clicked`.
+component Choice inherits Rectangle {
     in property <string> label;
+    in property <string> sub;
     in property <bool> selected;
     callback clicked();
-    height: 34px;
+    height: root.sub == "" ? 36px : 48px;
     border-radius: Theme.radius_sm;
-    border-width: 1px;
-    border-color: root.selected ? Theme.accent_hi : Theme.panel_border;
+    border-width: root.selected ? 2px : 1px;
+    border-color: root.selected ? Theme.gold : Theme.ctl_border;
     background: root.selected
-        ? @linear-gradient(180deg, Theme.accent_hi 0%, Theme.accent 60%, Theme.accent_lo 100%)
-        : (touch.has-hover ? Theme.btn_bg_hover : Theme.btn_bg);
-    animate background { duration: 120ms; }
-    Text {
-        text: root.label;
-        color: root.selected ? Theme.text_on_accent : Theme.text_main;
-        font-size: Theme.font_body;
-        font-weight: root.selected ? 700 : 500;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+        ? @linear-gradient(180deg, Theme.cranberry_hi 0%, Theme.cranberry 55%, Theme.cranberry_lo 100%)
+        : (touch.has-hover ? Theme.ctl_bg_hover : Theme.ctl_bg);
+    drop-shadow-color: root.selected ? #d9454c88 : transparent;
+    drop-shadow-blur: root.selected ? 10px : 0px;
+    animate background, drop-shadow-blur { duration: 160ms; }
+    VerticalLayout {
+        alignment: center;
+        spacing: 1px;
+        Text {
+            text: root.label;
+            color: Theme.text_main;
+            font-size: Theme.font_body;
+            font-weight: root.selected ? 700 : 500;
+            horizontal-alignment: center;
+        }
+        if root.sub != "": Text {
+            text: root.sub;
+            color: root.selected ? #ffe3c2 : Theme.text_dim;
+            font-size: 11px;
+            horizontal-alignment: center;
+        }
     }
     touch := TouchArea {
+        mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
 }
 
-// A dialog push button. `primary` gives it the amber accent styling.
+// A dialog push button. `primary` gives it the warm candle-gold styling.
 component Btn inherits Rectangle {
     in property <string> label;
     in property <bool> primary;
     callback clicked();
-    min-width: 88px;
-    height: 34px;
-    border-radius: Theme.radius_sm;
+    min-width: 96px;
+    height: 36px;
+    border-radius: 18px;
     border-width: 1px;
-    border-color: root.primary ? Theme.accent_hi : Theme.panel_border;
+    border-color: root.primary ? Theme.gold_hi : Theme.ctl_border;
     background: root.primary
-        ? (touch.has-hover ? Theme.accent_hi : Theme.accent)
-        : (touch.has-hover ? Theme.btn_bg_hover : Theme.btn_bg);
-    animate background { duration: 120ms; }
-    Text {
-        text: root.label;
-        color: root.primary ? Theme.text_on_accent : Theme.text_main;
-        font-size: Theme.font_body;
-        font-weight: root.primary ? 700 : 500;
-        horizontal-alignment: center;
-        vertical-alignment: center;
+        ? (touch.has-hover
+            ? @linear-gradient(180deg, #ffe49a 0%, Theme.gold_hi 100%)
+            : @linear-gradient(180deg, Theme.gold_hi 0%, Theme.gold 100%))
+        : (touch.has-hover ? Theme.ctl_bg_hover : Theme.ctl_bg);
+    drop-shadow-color: root.primary ? #e9b94966 : #00000055;
+    drop-shadow-blur: root.primary ? 12px : 4px;
+    drop-shadow-offset-y: 1px;
+    animate background { duration: 140ms; }
+    HorizontalLayout {
+        padding-left: 18px;
+        padding-right: 18px;
+        Text {
+            text: root.label;
+            color: root.primary ? Theme.text_on_gold : Theme.text_main;
+            font-size: Theme.font_body;
+            font-weight: root.primary ? 700 : 500;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
     }
     touch := TouchArea {
+        mouse-cursor: pointer;
         clicked => { root.clicked(); }
+    }
+}
+
+// Rolling snow drifts along the bottom of the window. Drawn in the window's
+// own fixed 580px-wide coordinate space.
+component SnowDrifts inherits Rectangle {
+    height: 30px;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 580;
+        viewbox-height: 30;
+        fill: Theme.snow_shade;
+        opacity: 0.85;
+        commands: "M 0 14 Q 60 2 140 12 Q 230 22 320 8 Q 420 -2 500 10 Q 545 16 580 8 L 580 30 L 0 30 Z";
+    }
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: 580;
+        viewbox-height: 30;
+        fill: Theme.snow;
+        commands: "M 0 22 Q 90 10 190 20 Q 290 28 390 16 Q 480 8 580 20 L 580 30 L 0 30 Z";
     }
 }
 
 export component SettingsWindow inherits Window {
     title: "snow — settings";
     // A fixed, comfortable size; the layout adapts within it.
-    width: 560px;
-    height: 620px;
-    background: Theme.wood_dark;
+    width: 580px;
+    height: 770px;
+    background: Theme.night_bottom;
 
     // --- Rust-bound state (stable names) ---
     in-out property <int> intensity: 1;
@@ -251,122 +453,171 @@ export component SettingsWindow inherits Window {
     callback ok();
     callback cancel();
 
-    // Log-wall backdrop fills the window.
-    LogWall { width: 100%; height: 100%; }
+    // --- Backdrop: night gradient, falling snow, drifts, fairy lights ---
+    Rectangle {
+        background: @linear-gradient(180deg, Theme.night_top 0%, Theme.night_bottom 100%);
+    }
+    // A faint warm glow behind the tree, like candlelight from a window.
+    Rectangle {
+        x: root.width - 190px;
+        y: 10px;
+        width: 200px;
+        height: 170px;
+        background: @radial-gradient(circle, #e9b94930 0%, #e9b94900 70%);
+    }
+    SnowFall { width: 100%; height: 100%; }
+    SnowDrifts {
+        y: root.height - self.height;
+        width: 100%;
+    }
+    FairyLights {
+        x: -6px;
+        y: 0;
+        width: root.width + 12px;
+    }
 
     VerticalLayout {
-        padding: Theme.pad;
-        spacing: Theme.gap;
+        padding: Theme.pad + 4px;
+        padding-top: 44px;
+        padding-bottom: 40px;
+        spacing: Theme.gap + 6px;
 
-        // --- Header: fireplace + title + night window ---
+        // --- Header: title + tree ---
         HorizontalLayout {
-            height: 96px;
             spacing: Theme.gap;
-            Fireplace { width: 96px; }
             VerticalLayout {
                 alignment: center;
+                spacing: 4px;
                 Text {
-                    text: "snow";
+                    text: "Let it snow";
                     color: Theme.text_main;
+                    font-family: Theme.font_display;
                     font-size: Theme.font_title;
-                    font-weight: 800;
+                    font-weight: 700;
                 }
                 Text {
-                    text: "cozy settings";
+                    text: "Set up the snowfall on your desktop";
                     color: Theme.text_dim;
                     font-size: Theme.font_body;
                 }
             }
-            NightWindow { horizontal-stretch: 1; }
+            ChristmasTree { }
         }
 
         // --- Intensity ---
-        Panel {
-            title: "Snow intensity";
+        Card {
+            title: "Snowfall";
+            hint: "how much snow comes down";
             HorizontalLayout {
                 spacing: 8px;
-                Segment {
-                    label: "Low"; selected: root.intensity == 0; horizontal-stretch: 1;
+                Choice {
+                    label: "Flurries"; sub: "light"; selected: root.intensity == 0; horizontal-stretch: 1;
                     clicked => { root.intensity = 0; }
                 }
-                Segment {
-                    label: "Medium"; selected: root.intensity == 1; horizontal-stretch: 1;
+                Choice {
+                    label: "Snowfall"; sub: "medium"; selected: root.intensity == 1; horizontal-stretch: 1;
                     clicked => { root.intensity = 1; }
                 }
-                Segment {
-                    label: "High"; selected: root.intensity == 2; horizontal-stretch: 1;
+                Choice {
+                    label: "Heavy snow"; sub: "high"; selected: root.intensity == 2; horizontal-stretch: 1;
                     clicked => { root.intensity = 2; }
                 }
-                Segment {
-                    label: "Max"; selected: root.intensity == 3; horizontal-stretch: 1;
+                Choice {
+                    label: "Blizzard"; sub: "max"; selected: root.intensity == 3; horizontal-stretch: 1;
                     clicked => { root.intensity = 3; }
                 }
             }
         }
 
         // --- Display picker ---
-        Panel {
-            title: "Displays — click to snow on one, several, or all";
+        Card {
+            title: "Displays";
+            hint: "click a screen to turn snow on or off";
             vertical-stretch: 1;
-            // The preview area the normalized rectangles are laid out within.
+            // The preview area the normalized rectangles are laid out within:
+            // a little night sky, with each monitor drawn as a window pane.
             preview := Rectangle {
                 vertical-stretch: 1;
-                background: Theme.night_top;
+                min-height: 120px;
+                background: @linear-gradient(180deg, Theme.sky_top 0%, Theme.sky_bottom 100%);
                 border-radius: Theme.radius_sm;
                 border-width: 1px;
-                border-color: Theme.panel_border;
+                border-color: #ffffff1a;
                 clip: true;
                 for d in root.displays: Rectangle {
-                    // Inset by 6px so adjacent monitors have a visible gap.
-                    x: preview.width * d.x + 6px;
-                    y: preview.height * d.y + 6px;
-                    width: max(0px, preview.width * d.w - 12px);
-                    height: max(0px, preview.height * d.h - 12px);
-                    border-radius: 4px;
+                    // Inset so adjacent monitors have a visible gap and the
+                    // snow cap has room above the pane.
+                    x: preview.width * d.x + 10px;
+                    y: preview.height * d.y + 14px;
+                    width: max(0px, preview.width * d.w - 20px);
+                    height: max(0px, preview.height * d.h - 24px);
+                    border-radius: 6px;
                     border-width: 2px;
-                    border-color: d.selected ? Theme.accent_hi : Theme.text_dim;
+                    border-color: d.selected ? Theme.gold_hi : Theme.pane_off_border;
                     background: d.selected
-                        ? @linear-gradient(180deg, Theme.accent 0%, Theme.accent_lo 100%)
-                        : #2b3650;
-                    animate background { duration: 120ms; }
+                        ? @linear-gradient(180deg, #ffd98a 0%, Theme.gold 55%, #c9772a 100%)
+                        : (pane-touch.has-hover ? #2e4366 : Theme.pane_off);
+                    drop-shadow-color: d.selected ? #ffc95c88 : transparent;
+                    drop-shadow-blur: d.selected ? 16px : 0px;
+                    animate background, drop-shadow-blur { duration: 160ms; }
                     Text {
                         text: d.index + 1;
-                        color: d.selected ? Theme.text_on_accent : Theme.text_main;
-                        font-size: 22px;
-                        font-weight: 800;
+                        color: d.selected ? #5a2a0e : Theme.text_dim;
+                        font-family: Theme.font_display;
+                        font-size: 26px;
+                        font-weight: 700;
                         horizontal-alignment: center;
                         vertical-alignment: center;
                     }
-                    TouchArea {
+                    Text {
+                        y: parent.height - 22px;
+                        width: parent.width;
+                        text: d.selected ? "snowing" : "off";
+                        color: d.selected ? #7a3a12 : #8ea0bd;
+                        font-size: 11px;
+                        horizontal-alignment: center;
+                    }
+                    if d.selected: SnowCap {
+                        x: 2px;
+                        y: -9px;
+                        width: parent.width - 4px;
+                        scale: 0.8;
+                    }
+                    pane-touch := TouchArea {
+                        mouse-cursor: pointer;
                         clicked => { root.toggle_display(d.index); }
                     }
                 }
             }
-            Btn {
-                label: "Select all displays";
-                clicked => { root.select_all_displays(); }
+            HorizontalLayout {
+                alignment: start;
+                Btn {
+                    label: "Snow on all displays";
+                    clicked => { root.select_all_displays(); }
+                }
             }
         }
 
         // --- Pause scope ---
-        Panel {
-            title: "When an app goes fullscreen, stop snow on…";
+        Card {
+            title: "Fullscreen pause";
+            hint: "when a game or video goes fullscreen, stop snow on";
             HorizontalLayout {
                 spacing: 8px;
-                Segment {
+                Choice {
                     label: "Only that display"; selected: root.pause_scope == 0; horizontal-stretch: 1;
                     clicked => { root.pause_scope = 0; }
                 }
-                Segment {
+                Choice {
                     label: "All displays"; selected: root.pause_scope == 1; horizontal-stretch: 1;
                     clicked => { root.pause_scope = 1; }
                 }
             }
         }
 
-        // --- Dialog buttons ---
+        // --- Dialog buttons (resting on the snow drifts) ---
         HorizontalLayout {
-            spacing: 8px;
+            spacing: 10px;
             alignment: end;
             Btn {
                 label: "Cancel";
