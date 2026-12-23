@@ -18,6 +18,9 @@ const WE_HID_THUMBNAIL: &str = "hidSystemThumbnail";
 /// What can be switched on and off in the menu, all on at first.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Feature {
+    FallingSnow,
+    SnowOnWindows,
+    SnowAtBottom,
     Snowballs,
     Sleigh,
     Lights,
@@ -26,7 +29,10 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 4] = [
+    pub const ALL: [Feature; 7] = [
+        Feature::FallingSnow,
+        Feature::SnowOnWindows,
+        Feature::SnowAtBottom,
         Feature::Snowballs,
         Feature::Sleigh,
         Feature::Lights,
@@ -35,6 +41,9 @@ impl Feature {
 
     pub fn title(self) -> &'static str {
         match self {
+            Feature::FallingSnow => "Falling snow",
+            Feature::SnowOnWindows => "Snow on windows",
+            Feature::SnowAtBottom => "Snow at the bottom of the screen",
             Feature::Snowballs => "Snowballs (hold ⌥ and drag snow)",
             Feature::Sleigh => "Santa's sleigh",
             Feature::Lights => "Screenshot lights",
@@ -44,6 +53,9 @@ impl Feature {
 
     fn key(self) -> &'static str {
         match self {
+            Feature::FallingSnow => "fallingSnow",
+            Feature::SnowOnWindows => "snowOnWindows",
+            Feature::SnowAtBottom => "snowAtBottom",
             Feature::Snowballs => "snowballs",
             Feature::Sleigh => "sleigh",
             Feature::Lights => "lights",

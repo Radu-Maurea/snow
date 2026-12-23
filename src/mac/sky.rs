@@ -20,6 +20,7 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::CALayer;
 
+use super::prefs::Feature;
 use super::sleigh::Sleigh;
 use crate::geom::{Rect, Vec2};
 use crate::raster::{self, Bgra};
@@ -28,8 +29,18 @@ use crate::sim;
 /// Behind every app window, in front of the desktop icons and widgets.
 const SKY_LEVEL: isize = -1;
 
-/// Layers of flakes, from small and slow to large and fast.
-const SHEETS: usize = 5;
+/// Layers of flakes for `density` flakes, from small and slow to large and
+/// fast. Each is one more full-screen picture for the graphics chip to blend,
+/// so light snowfall, the choice for slow machines, gets by with two.
+fn sheet_count(density: usize) -> usize {
+    match density {
+        0 => 0,
+        1..=150 => 2,
+        151..=300 => 3,
+        301..=600 => 4,
+        _ => 5,
+    }
+}
 
 /// Size of the image each sheet repeats, in points.
 const TILE: (i32, i32) = (896, 560);
@@ -116,23 +127,30 @@ impl Sky {
         }
     }
 
-    /// Cover `frame` (in AppKit coordinates) with the snowfall of `cfg`.
+    /// Cover `frame` (in AppKit coordinates) with the snowfall of `cfg`, if
+    /// snow is to fall at all.
     pub fn place(&mut self, frame: NSRect, cfg: &sim::Config) {
         self.window.setFrame_display(frame, false);
-        if self.made_for == (frame.size, cfg.density) {
+        let density = if Feature::FallingSnow.enabled() {
+            cfg.density
+        } else {
+            0
+        };
+        let sheets = sheet_count(density);
+        if self.made_for == (frame.size, density) {
             return;
         }
-        self.made_for = (frame.size, cfg.density);
+        self.made_for = (frame.size, density);
         for old in self.sheets.drain(..) {
             old.layer.removeFromSuperlayer();
         }
         let (w, h) = (frame.size.width, frame.size.height);
         let (tile_w, tile_h) = (TILE.0 as f64, TILE.1 as f64);
-        let per_sheet = cfg.density as f64 / SHEETS as f64;
+        let per_sheet = density as f64 / sheets.max(1) as f64;
         let count = (per_sheet * tile_w * tile_h / (w * h).max(1.0)).round() as usize;
-        for i in 0..SHEETS {
+        for i in 0..sheets {
             // Radius 1.2 to 3.2; larger flakes are nearer and fall faster.
-            let radius = 1.2 + 2.0 * i as f64 / (SHEETS - 1) as f64;
+            let radius = 1.2 + 2.0 * i as f64 / (sheets - 1) as f64;
             let picture = image(
                 TILE.0,
                 TILE.1,
@@ -172,6 +190,15 @@ impl Sky {
             self.view.setBounds(frame);
             self.view.setFrame(frame);
         }
+    }
+
+    /// Whether nothing in the sky moves.
+    pub fn still(&self) -> bool {
+        self.sheets.is_empty() && self.loose.is_empty() && !self.sleigh.flying()
+    }
+
+    pub fn sleigh_flies(&self) -> bool {
+        self.sleigh.flying()
     }
 
     /// Whether a snowball at `p` hits the sleigh; see [`Sleigh::hit`].

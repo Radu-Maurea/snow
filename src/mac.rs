@@ -10,7 +10,7 @@
 //! * **Nothing is drawn per frame.** The snowfall is ready-made pictures that
 //!   get moved, behind the app windows ([`sky`]). The overlay above the windows
 //!   holds only settled snow and is redrawn only when that changes.
-//! * **Few frames.** [`FRAME_INTERVAL`] normally, [`DRAG_INTERVAL`] only while a mouse
+//! * **Few frames.** [`frame_intervals`] normally, [`DRAG_INTERVAL`] only while a mouse
 //!   button is down, [`RESCAN_INTERVAL`] while windows hide the sky, and none
 //!   while everything is off.
 //! * **The Dock is not the floor.** The overlay sits above app windows but below
@@ -54,7 +54,7 @@ use objc2_io_surface::{
 use objc2_quartz_core::{CALayer, CATransaction};
 use slint::ComponentHandle;
 
-use crate::config::{self, Settings};
+use crate::config::{self, Intensity, Settings};
 use crate::geom::{Rect, Vec2};
 use crate::raster::{Bgra, Painter};
 use crate::settings_window::{self, PreviewMonitor};
@@ -69,9 +69,25 @@ use snowballs::{Mouse, Snowballs};
 /// its snow keeps up.
 const DRAG_INTERVAL: Duration = Duration::from_millis(16);
 
-/// Time between frames of falling snow, a whole number of 60 Hz refreshes. The
-/// window server's work is proportional to the rate, and snow is slow.
-const FRAME_INTERVAL: Duration = Duration::from_millis(50);
+/// How much snow can fall. The same setting as in the settings window.
+const AMOUNTS: [(Intensity, &str); 4] = [
+    (Intensity::Low, "Low (for old Macs)"),
+    (Intensity::Medium, "Medium"),
+    (Intensity::High, "High"),
+    (Intensity::Max, "Ultra"),
+];
+
+/// Time between frames of falling snow, and while the sleigh flies, which is
+/// faster. Whole numbers of 60 Hz refreshes. The window server's work is
+/// proportional to the rate, and snow is slow.
+fn frame_intervals(intensity: Intensity) -> (Duration, Duration) {
+    let (snow, sleigh) = match intensity {
+        Intensity::Low => (66, 50),
+        Intensity::Medium | Intensity::High => (50, 33),
+        Intensity::Max => (33, 33),
+    };
+    (Duration::from_millis(snow), Duration::from_millis(sleigh))
+}
 
 /// How often windows and displays are re-read. While a mouse button is down
 /// windows are re-read every frame, so snow follows a dragged window.
@@ -240,13 +256,14 @@ impl Overlay {
         let local = windows_on(windows, bounds);
         let area = uncovered_area(bounds, &local);
         // Slivers beside the menu bar and Dock alone are not worth compositing
-        // the screen for.
-        let mut work = self.monitor.work_area;
-        work = Rect::new(
-            work.left - bounds.left,
-            work.top - bounds.top,
-            work.right - bounds.left,
-            work.bottom - bounds.top,
+        // the screen for. Maximized windows can stop a little short of them.
+        const SLIVER: i32 = 8;
+        let work = self.monitor.work_area;
+        let work = Rect::new(
+            work.left - bounds.left + SLIVER,
+            work.top - bounds.top + SLIVER,
+            work.right - bounds.left - SLIVER,
+            work.bottom - bounds.top - SLIVER,
         );
         let shows = !local.iter().any(|w| contains(w.rect, work)) && area.width() > 0;
         without_animation(|| self.sky.show_only(area));
@@ -406,6 +423,8 @@ struct App {
     toggle_item: Retained<NSMenuItem>,
     /// The switches in the menu, in the order of [`Feature::ALL`].
     feature_items: Vec<Retained<NSMenuItem>>,
+    /// The choices of how much snow falls, in the order of [`AMOUNTS`].
+    amount_items: Vec<Retained<NSMenuItem>>,
     snowing: bool,
     /// What is allowed by the switches, combined with the mouse in `tick`.
     options: Input,
@@ -448,6 +467,13 @@ define_class!(
             if let Some(&feature) = Feature::ALL.get(sender.tag() as usize) {
                 feature.set_enabled(!feature.enabled());
                 with_app(App::apply_features);
+            }
+        }
+
+        #[unsafe(method(setAmount:))]
+        fn set_amount(&self, sender: &NSMenuItem) {
+            if let Some(&(intensity, _)) = AMOUNTS.get(sender.tag() as usize) {
+                with_app(|app| app.set_amount(intensity));
             }
         }
 
@@ -494,7 +520,7 @@ impl App {
         let (settings_tx, settings_rx) = channel();
         let target = MenuTarget::new(mtm);
         let menu = NSMenu::new(mtm);
-        let item = |title: &str, action, key: &str| {
+        let item = |menu: &NSMenu, title: &str, action, key: &str| {
             // SAFETY: `MenuTarget` implements every action used below.
             let item = unsafe {
                 let item = NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -509,20 +535,34 @@ impl App {
             menu.addItem(&item);
             item
         };
-        let toggle_item = item("Toggle snow", sel!(toggleSnow:), "");
+        let toggle_item = item(&menu, "Toggle snow", sel!(toggleSnow:), "");
         menu.addItem(&NSMenuItem::separatorItem(mtm));
+        // An item without an action of its own, to open the submenu.
+        let amounts = NSMenu::new(mtm);
+        let amount = NSMenuItem::new(mtm);
+        amount.setTitle(ns_string!("Amount of falling snow"));
+        amount.setSubmenu(Some(&amounts));
+        menu.addItem(&amount);
+        let amount_items = (0..)
+            .zip(AMOUNTS)
+            .map(|(i, (_, title))| {
+                let item = item(&amounts, title, sel!(setAmount:), "");
+                item.setTag(i);
+                item
+            })
+            .collect();
         let feature_items = (0..)
             .zip(Feature::ALL)
             .map(|(i, feature)| {
-                let item = item(feature.title(), sel!(toggleFeature:), "");
+                let item = item(&menu, feature.title(), sel!(toggleFeature:), "");
                 item.setTag(i);
                 item
             })
             .collect();
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        item("Settings…", sel!(openSettings:), ",");
+        item(&menu, "Settings…", sel!(openSettings:), ",");
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        item("Quit", sel!(quitSnow:), "q");
+        item(&menu, "Quit", sel!(quitSnow:), "q");
 
         let status_item =
             NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
@@ -556,6 +596,7 @@ impl App {
             last_scan: None,
             toggle_item,
             feature_items,
+            amount_items,
             snowing: true,
             options: Input {
                 pressed: false,
@@ -583,7 +624,13 @@ impl App {
         self.start();
     }
 
-    /// Match everything to the switches in the menu.
+    fn set_amount(&mut self, intensity: Intensity) {
+        self.settings.intensity = intensity;
+        settings_window::save_with_feedback(&self.settings);
+        self.apply_features();
+    }
+
+    /// Match everything to the settings and the switches in the menu.
     fn apply_features(&mut self) {
         let state = |on| {
             if on {
@@ -600,6 +647,16 @@ impl App {
         if lights != self.lights.is_some() {
             self.lights = lights.then(|| Lights::new(self.mtm));
         }
+        for (item, amount) in self.amount_items.iter().zip(AMOUNTS) {
+            item.setState(state(self.settings.intensity == amount.0));
+        }
+        let cfg = self.sim_config();
+        let primary_height = primary_height(self.mtm);
+        for overlay in &mut self.overlays {
+            overlay.field.set_config(cfg);
+            let frame = to_cocoa(overlay.monitor.bounds, primary_height);
+            overlay.sky.place(frame, &cfg);
+        }
         prefs::hide_system_thumbnail(lights && Feature::DirectScreenshots.enabled());
         self.options = Input {
             pressed: false,
@@ -610,7 +667,7 @@ impl App {
             self.timer.stop();
         } else if !self.timer.running() {
             self.timer
-                .start(slint::TimerMode::Repeated, FRAME_INTERVAL, || {
+                .start(slint::TimerMode::Repeated, RESCAN_INTERVAL, || {
                     with_app(App::tick)
                 });
         }
@@ -618,19 +675,13 @@ impl App {
 
     fn tick(&mut self) {
         let now = Instant::now();
-        let dt = (now - self.last_tick).as_secs_f32().min(0.15);
+        let dt = (now - self.last_tick).as_secs_f32().min(0.25);
         self.last_tick = now;
 
         if let Some(settings) = self.settings_rx.try_iter().last() {
             self.settings = settings;
             self.reconcile_overlays();
-            let cfg = self.sim_config();
-            let primary_height = primary_height(self.mtm);
-            for overlay in &mut self.overlays {
-                overlay.field.set_config(cfg);
-                let frame = to_cocoa(overlay.monitor.bounds, primary_height);
-                overlay.sky.place(frame, &cfg);
-            }
+            self.apply_features();
         }
 
         let rescan = self.last_scan.is_none_or(|t| now - t >= RESCAN_INTERVAL);
@@ -693,13 +744,20 @@ impl App {
             && !self
                 .overlays
                 .iter()
-                .any(|o| o.visible && (o.sky_shows || o.snowballs.active()));
+                .any(|o| o.visible && (o.sky_shows && !o.sky.still() || o.snowballs.active()));
+        let (snow_interval, sleigh_interval) = frame_intervals(self.settings.intensity);
         let interval = if dragging || lights_busy || self.overlays.iter().any(Overlay::busy) {
             DRAG_INTERVAL
         } else if still {
             RESCAN_INTERVAL
+        } else if self
+            .overlays
+            .iter()
+            .any(|o| o.visible && o.sky_shows && o.sky.sleigh_flies())
+        {
+            sleigh_interval
         } else {
-            FRAME_INTERVAL
+            snow_interval
         };
         if self.timer.interval() != interval {
             self.timer.set_interval(interval);
@@ -709,6 +767,8 @@ impl App {
     fn sim_config(&self) -> sim::Config {
         sim::Config {
             simulate_snowfall: false,
+            snow_on_windows: Feature::SnowOnWindows.enabled(),
+            snow_on_floor: Feature::SnowAtBottom.enabled(),
             ..self.settings.to_sim_config()
         }
     }

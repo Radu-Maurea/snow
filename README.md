@@ -50,6 +50,11 @@ cargo run --release
 A snowflake appears in the menu bar, with the settings and a switch for each of
 these:
 
+- **Amount of falling snow**: Low, Medium, High or Ultra, the same setting as in
+  the settings window. It also sets how often the snow moves, which is what
+  costs: 15 times a second on Low, 20 on Medium and High, 30 on Ultra.
+- **Falling snow**, **Snow on windows** and **Snow at the bottom of the screen**,
+  each on its own. Without falling snow the app costs next to nothing.
 - **Snowballs**: hold Option (⌥) and drag through settled snow to roll a ball,
   let go to throw it.
 - **Santa's sleigh** crosses the sky every 50 seconds, behind the windows. It
@@ -58,7 +63,7 @@ these:
   every new screenshot, with the last five hung on it, and while the pointer is
   on its peeking bulb. Click a picture to open it, drag it into another app, or
   take it off with the X; the file stays. A screenshot taken to the clipboard
-  lights a CLIPBOARD sign until something else is copied.
+  has a gold frame and a CLIPBOARD tag, and lights a CLIPBOARD sign until something else is copied.
 - **Screenshots go straight to the lights** turns off the system's own floating
   thumbnail while the app runs, and turns it back on when you quit. After a
   crash, start and quit the app once to get it back.
@@ -74,8 +79,8 @@ The macOS front end is `src/mac.rs`; the simulation, the rasterizer
 (`src/raster.rs`) and the settings window are shared with Windows. What
 differs: snow lands on the bottom edge of the screen, behind the Dock, and the
 overlay draws one pixel per point, scaled up on Retina displays. Falling snow
-is not simulated flake by flake but a few ready-made pictures that get moved,
-20 times a second and only where no window covers the sky: the window server's
+is not simulated flake by flake but a few ready-made pictures that get moved, a
+few times a second and only where no window covers the sky: the window server's
 work grows with both. The rest of this document describes the Windows version.
 
 ## Build (Windows)

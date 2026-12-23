@@ -82,6 +82,8 @@ const BULB_COLORS: [(u8, u8, u8); 4] = [
 struct Card {
     file: PathBuf,
     picture: CFRetained<CGImage>,
+    /// Taken to the clipboard, not to a file.
+    clipboard: bool,
 }
 
 pub struct Lights {
@@ -166,7 +168,7 @@ impl Lights {
             for file in fresh_screenshots(&folder) {
                 if !self.seen.contains(&file) {
                     self.seen.push(file.clone());
-                    self.hang(file, now);
+                    self.hang(file, false, now);
                 }
             }
         }
@@ -186,7 +188,7 @@ impl Lights {
         let is_screenshot = is_bare_image(&types) && screenshot_tool_runs();
         if is_screenshot {
             if let Some(file) = save_clipboard_image(&pasteboard, count) {
-                self.hang(file, now);
+                self.hang(file, true, now);
             }
             self.stay_until = now + STAY;
         }
@@ -196,12 +198,19 @@ impl Lights {
         }
     }
 
-    fn hang(&mut self, file: PathBuf, now: Instant) {
+    fn hang(&mut self, file: PathBuf, clipboard: bool, now: Instant) {
         // Screen recordings and the like have no picture to show.
         let Some(picture) = thumbnail(&file) else {
             return;
         };
-        self.cards.insert(0, Card { file, picture });
+        self.cards.insert(
+            0,
+            Card {
+                file,
+                picture,
+                clipboard,
+            },
+        );
         self.cards.truncate(MAX_CARDS);
         self.stay_until = now + STAY;
         self.rebuild();
@@ -308,6 +317,7 @@ impl Lights {
         self.bulbs.reverse();
 
         let white = CGColor::new_generic_gray(1.0, 1.0);
+        let gold = CGColor::new_generic_rgb(1.0, 0.77, 0.24, 1.0);
         let close = image(
             CLOSE_SIDE * 2,
             CLOSE_SIDE * 2,
@@ -320,9 +330,16 @@ impl Lights {
             layer.setMasksToBounds(true);
             layer.setCornerRadius(5.0);
             layer.setBackgroundColor(Some(&white));
-            layer.setBorderColor(Some(&white));
+            layer.setBorderColor(Some(if card.clipboard { &gold } else { &white }));
             layer.setBorderWidth(3.0);
-            add(&layer, card_rect(i, self.sign));
+            let r = card_rect(i, self.sign);
+            add(&layer, r);
+            if card.clipboard {
+                let tag = Rect::new(r.left + 14, r.bottom - 26, r.right - 14, r.bottom - 7);
+                let (w, h) = (tag.width() * 2, tag.height() * 2);
+                let sign = raster::sign_sprite(w, h, "CLIPBOARD", &BULB_COLORS[1..2]);
+                add(&image_layer(&image(w, h, &sign)), tag);
+            }
             add(&image_layer(&close), close_rect(i, self.sign));
         }
 

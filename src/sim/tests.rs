@@ -626,3 +626,25 @@ fn flakes_keep_different_fall_speeds() {
     let max = speeds.iter().cloned().fold(0.0, f32::max);
     assert!(max - min > 30.0, "speeds should differ: {min}..{max}");
 }
+
+#[test]
+fn snow_settles_only_where_it_is_wanted() {
+    for (on_windows, on_floor) in [(true, true), (true, false), (false, true), (false, false)] {
+        let cfg = Config {
+            simulate_snowfall: false,
+            snow_on_windows: on_windows,
+            snow_on_floor: on_floor,
+            ..Config::default()
+        };
+        let mut field = SnowField::new(800.0, 600.0, cfg);
+        field.set_windows(&[Window {
+            id: 1,
+            rect: Rect::new(100, 200, 500, 400),
+        }]);
+        for _ in 0..200 {
+            field.step(0.1);
+        }
+        assert_eq!(field.windows[0].piles.iter().any(|&h| h > 0.0), on_windows);
+        assert_eq!(field.ground.iter().any(|&h| h > 0.0), on_floor);
+    }
+}

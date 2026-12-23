@@ -15,10 +15,13 @@ use crate::raster;
 const FLIGHT_EVERY: f32 = 50.0;
 
 /// Points per second.
-const SPEED: f32 = 150.0;
+const SPEED: f32 = 230.0;
 
-/// Size on screen: two points for each pixel of the picture.
-const SIZE: (f32, f32) = (324.0, 124.0);
+/// Size on screen: 1.5 points, 3 Retina pixels, for each pixel of the picture.
+const SIZE: (f32, f32) = (243.0, 93.0);
+
+/// The picture holds this many side by side, Santa's arm from out to up.
+const ARM_FRAMES: usize = 3;
 
 /// Presents lost per hit, and how fast they fall (points per second squared).
 const PRESENTS: usize = 5;
@@ -85,6 +88,7 @@ impl Sleigh {
                 *t += dt;
                 tilt += (*t * 11.0).sin() * 0.4 * (-*t * 1.6).exp();
             }
+            f.layer.setContentsRect(frame_rect(arm_frame(f.time)));
             f.layer.setPosition(in_layer(f.pos, size.1));
             let (sin, cos) = (tilt as f64).sin_cos();
             let flip = f.direction as f64;
@@ -150,6 +154,10 @@ impl Sleigh {
         });
     }
 
+    pub fn flying(&self) -> bool {
+        self.flight.is_some() || !self.presents.is_empty()
+    }
+
     /// Whether a snowball at `p` (top-left points) touches the sleigh. If so it
     /// wobbles and loses some presents, drawn into `view`, `height` points tall.
     pub fn hit(&mut self, p: Vec2, view: &CALayer, height: f32) -> bool {
@@ -195,6 +203,26 @@ impl Sleigh {
     }
 }
 
+/// Santa waves a few times, holds the arm up, and starts over.
+fn arm_frame(time: f32) -> usize {
+    const SWING: [usize; 4] = [2, 1, 0, 1];
+    let t = time % 2.6;
+    if t < 1.92 {
+        SWING[(t / 0.12) as usize % SWING.len()]
+    } else {
+        2
+    }
+}
+
+/// The part of the picture that shows `frame`, as a fraction of it.
+fn frame_rect(frame: usize) -> NSRect {
+    let width = 1.0 / ARM_FRAMES as f64;
+    NSRect::new(
+        NSPoint::new(frame as f64 * width, 0.0),
+        NSSize::new(width, 1.0),
+    )
+}
+
 /// Top-left point to a position in a layer `height` points tall, whose y axis
 /// points up.
 pub fn in_layer(p: Vec2, height: f32) -> NSPoint {
@@ -211,5 +239,27 @@ fn decode_png(bytes: &[u8]) -> Option<CFRetained<CGImage>> {
             true,
             CGColorRenderingIntent::RenderingIntentDefault,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn santa_waves_through_every_frame() {
+        let frames: Vec<usize> = (0..260).map(|i| arm_frame(i as f32 * 0.01)).collect();
+        for frame in 0..ARM_FRAMES {
+            assert!(frames.contains(&frame));
+        }
+        assert!(frames.iter().all(|&f| f < ARM_FRAMES));
+    }
+
+    #[test]
+    fn the_picture_matches_its_size_on_screen() {
+        let picture = decode_png(include_bytes!("../../assets/sleigh.png")).unwrap();
+        let frame = CGImage::width(Some(&picture)) / ARM_FRAMES;
+        assert_eq!(frame as f32 * 1.5, SIZE.0);
+        assert_eq!(CGImage::height(Some(&picture)) as f32 * 1.5, SIZE.1);
     }
 }

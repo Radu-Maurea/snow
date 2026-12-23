@@ -123,7 +123,7 @@ fn save_with_feedback(settings: &Settings) {
 /// Persist `settings`, surfacing a write failure instead of swallowing it. The
 /// notice is shown by the system, outside this process's event loop.
 #[cfg(target_os = "macos")]
-fn save_with_feedback(settings: &Settings) {
+pub fn save_with_feedback(settings: &Settings) {
     use objc2_core_foundation::{kCFUserNotificationCautionAlertLevel, CFString, CFUserNotification};
 
     let Err(err) = crate::config::save(settings) else {

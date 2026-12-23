@@ -128,6 +128,9 @@ pub struct Config {
     /// draws the snowfall itself: `density` only says whether it snows, piles
     /// grow evenly, and the only flakes here are loose snow.
     pub simulate_snowfall: bool,
+    /// Whether snow settles on windows, and on the floor.
+    pub snow_on_windows: bool,
+    pub snow_on_floor: bool,
 }
 
 impl Default for Config {
@@ -143,6 +146,8 @@ impl Default for Config {
             base_growth_delay: DEFAULT_BASE_GROWTH_DELAY,
             shake_strength: DEFAULT_SHAKE_STRENGTH,
             simulate_snowfall: true,
+            snow_on_windows: true,
+            snow_on_floor: true,
         }
     }
 }
@@ -712,6 +717,14 @@ impl SnowField {
         });
 
         self.grow_piles(dt);
+        if !self.cfg.snow_on_windows {
+            for w in &mut self.windows {
+                w.piles.fill(0.0);
+            }
+        }
+        if !self.cfg.snow_on_floor {
+            self.ground.fill(0.0);
+        }
         // The cursor is reported afresh every frame it is on this monitor.
         self.cursor = None;
 
