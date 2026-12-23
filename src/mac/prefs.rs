@@ -23,6 +23,8 @@ pub enum Feature {
     Eco,
     FallingSnow,
     SnowOnWindows,
+    /// Snow that falls off one window gathers on the next.
+    SnowPilesUp,
     SnowOnDock,
     SnowAtBottom,
     Snowballs,
@@ -38,10 +40,11 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 12] = [
+    pub const ALL: [Feature; 13] = [
         Feature::Eco,
         Feature::FallingSnow,
         Feature::SnowOnWindows,
+        Feature::SnowPilesUp,
         Feature::SnowOnDock,
         Feature::SnowAtBottom,
         Feature::Snowballs,
@@ -58,6 +61,7 @@ impl Feature {
             Feature::Eco => "Eco: snow and Santa come by every 2 minutes",
             Feature::FallingSnow => "Falling snow",
             Feature::SnowOnWindows => "Snow on windows",
+            Feature::SnowPilesUp => "Snow from one window piles up on another",
             Feature::SnowOnDock => "Snow on the Dock",
             Feature::Elf => "Elf in the corner (click it to sweep snow)",
             Feature::SnowAtBottom => "Snow at the bottom of the screen",
@@ -75,6 +79,7 @@ impl Feature {
             Feature::Eco => "eco",
             Feature::FallingSnow => "fallingSnow",
             Feature::SnowOnWindows => "snowOnWindows",
+            Feature::SnowPilesUp => "snowPilesUp",
             Feature::SnowOnDock => "snowOnDock",
             Feature::Elf => "elf",
             Feature::SnowAtBottom => "snowAtBottom",

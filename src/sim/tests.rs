@@ -664,6 +664,7 @@ fn settling_pair() -> SnowField {
     let cfg = Config {
         simulate_snowfall: false,
         loose_snow_settles: true,
+        resize_keeps_snow: true,
         ..Config::default()
     };
     let mut field = SnowField::new_seeded(1000.0, 800.0, cfg, 7);
@@ -748,4 +749,30 @@ fn swept_snow_stays_away_for_a_while() {
         field.step(0.1);
     }
     assert!(field.snowy_span(Some(1)).is_some());
+}
+
+#[test]
+fn without_settling_no_window_gets_more_than_its_own_layer() {
+    let mut field = settling_pair();
+    let cap = field.cfg.dusting_cap;
+    let highest = |f: &SnowField| f.windows.iter().flat_map(|w| &w.piles).fold(0.0, |a: f32, &h| a.max(h));
+    field.windows[1].piles[10] = 30.0;
+    field.set_config(Config {
+        loose_snow_settles: false,
+        ..field.cfg
+    });
+    assert!(highest(&field) <= cap);
+    for i in 0..20 {
+        field.set_windows(&pair(100 + i * 5, 500 + i * 5));
+        field.step(0.016);
+    }
+    assert_eq!(field.active_count(), 0, "nothing spills");
+
+    // Shrinking still drops only the part that goes, and it lands nowhere.
+    field.set_windows(&pair(195, 450));
+    assert!(field.active_count() > 10 && field.window_pile_at(1, 300.0) > 5.0);
+    for _ in 0..200 {
+        field.step(0.05);
+    }
+    assert!(highest(&field) <= cap);
 }

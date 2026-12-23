@@ -65,6 +65,8 @@ these:
 - **Snowmen**: let a large snowball go gently and it stays where it lands. Two
   more on top make a snowman, on the ground, the Dock or a window. It stands until
   a snowball hits it, its window closes or the elf comes by.
+- **Snow from one window piles up on another**: snow slides off a window pushed
+  towards another and gathers there. Switched off, each window has only its own.
 - **Snow on the Dock**, in the same way as on windows.
 - **Elf**: he waits in the bottom left corner. Click him to have the windows, the
   Dock, the bottom of the screen or everything swept. No new snow settles there

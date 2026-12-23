@@ -153,10 +153,12 @@ pub struct Config {
     /// Whether snow settles on windows, and on the floor.
     pub snow_on_windows: bool,
     pub snow_on_floor: bool,
-    /// Whether loose snow comes to rest on the windows it falls on. Then a window
-    /// that shrinks also keeps the snow on the part that is left, and one pushed
-    /// towards another spills snow onto it.
+    /// Whether loose snow comes to rest on the windows it falls on, and a window
+    /// pushed towards another spills snow onto it.
     pub loose_snow_settles: bool,
+    /// Whether a window that is resized keeps the snow on the part that is left,
+    /// instead of losing all of it.
+    pub resize_keeps_snow: bool,
 }
 
 impl Default for Config {
@@ -175,6 +177,7 @@ impl Default for Config {
             snow_on_windows: true,
             snow_on_floor: true,
             loose_snow_settles: false,
+            resize_keeps_snow: false,
         }
     }
 }
@@ -479,6 +482,12 @@ impl SnowField {
     /// next [`step`](SnowField::step). Existing piles are untouched. This is the
     /// hook the Windows live-apply path pushes `Settings::to_sim_config()` into.
     pub fn set_config(&mut self, cfg: Config) {
+        if self.cfg.loose_snow_settles && !cfg.loose_snow_settles {
+            // What had piled up goes back to an ordinary layer.
+            for pile in self.windows.iter_mut().flat_map(|w| &mut w.piles) {
+                *pile = pile.min(cfg.dusting_cap);
+            }
+        }
         self.cfg = cfg;
     }
 
@@ -514,7 +523,7 @@ impl SnowField {
                 continue;
             };
             let mut snow = previous.swap_remove(pos);
-            if self.cfg.loose_snow_settles && snow.resized_to(&w.rect) {
+            if self.cfg.resize_keeps_snow && snow.resized_to(&w.rect) {
                 let lost = snow.fit(w.rect);
                 self.tumble(lost, w.rect.top as f32, w.id);
             } else if snow.resized_to(&w.rect) {
