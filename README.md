@@ -83,7 +83,7 @@ and notes, and decorations:
 - **Notes on baubles**: *New note…* in the menu hangs one at the top of the screen.
   Point at it to read, edit or finish it. Notes stay after a restart.
 - **Gust of wind**: hold Control (⌃) and swing the mouse left or right, and all
-  that has settled on that display blows away. Finished snowmen and the like stand.
+  that has settled blows away. Finished snowmen and the like stand.
 - **Tinsel on Control Center** while it is open.
 - **Bulbs for tags on the desktop** (off at first) covers the Finder's tag dots
   with bulbs. macOS asks whether Snow may control the Finder, which is the only one
