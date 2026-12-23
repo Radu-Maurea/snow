@@ -48,7 +48,8 @@ cargo run --release
 ```
 
 A snowflake appears in the menu bar, with the settings and a switch for each of
-these:
+these, in submenus for falling snow, settled snow, Santa and the elf, screenshots
+and notes, and decorations:
 
 - **Eco** (on at first): snow falls for 15 seconds every 2 minutes, with Santa,
   and whenever the desktop is uncovered. Settled snow stays. On battery it falls

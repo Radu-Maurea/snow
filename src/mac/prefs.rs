@@ -17,6 +17,9 @@ const THUMBNAIL: &str = "show-thumbnail";
 /// Set while the thumbnail is off because of us, so that only we undo it.
 const WE_HID_THUMBNAIL: &str = "hidSystemThumbnail";
 
+/// The submenu that also has the amount of snow.
+pub const FALLING_SNOW: &str = "❄️ Falling snow";
+
 /// What can be switched on and off in the menu, all but one on at first.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Feature {
@@ -50,47 +53,73 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 18] = [
-        Feature::Eco,
-        Feature::FallingSnow,
-        Feature::SmoothSnow,
-        Feature::TrueWinter,
-        Feature::SnowOnWindows,
-        Feature::SnowPilesUp,
-        Feature::SnowOnDock,
-        Feature::SnowAtBottom,
-        Feature::Snowballs,
-        Feature::Elf,
-        Feature::House,
-        Feature::Notes,
-        Feature::Sleigh,
-        Feature::Lights,
-        Feature::DirectScreenshots,
-        Feature::ControlCenter,
-        Feature::TagBulbs,
-        Feature::BlinkingFolders,
+    /// The submenus of the menu, with what is in them.
+    pub const GROUPS: [(&str, &[Feature]); 5] = [
+        (
+            FALLING_SNOW,
+            &[
+                Feature::FallingSnow,
+                Feature::TrueWinter,
+                Feature::SmoothSnow,
+                Feature::Eco,
+            ],
+        ),
+        (
+            "🏔 Settled snow",
+            &[
+                Feature::SnowOnWindows,
+                Feature::SnowPilesUp,
+                Feature::SnowOnDock,
+                Feature::SnowAtBottom,
+                Feature::Snowballs,
+            ],
+        ),
+        (
+            "🎅 Santa and the elf",
+            &[Feature::Sleigh, Feature::Elf, Feature::House],
+        ),
+        (
+            "📸 Screenshots and notes",
+            &[Feature::Lights, Feature::DirectScreenshots, Feature::Notes],
+        ),
+        (
+            "🎄 Decorations",
+            &[
+                Feature::BlinkingFolders,
+                Feature::TagBulbs,
+                Feature::ControlCenter,
+            ],
+        ),
     ];
+
+    /// All of them, in the order of the menu.
+    pub fn all() -> impl Iterator<Item = Feature> {
+        Self::GROUPS
+            .iter()
+            .flat_map(|(_, features)| *features)
+            .copied()
+    }
 
     pub fn title(self) -> &'static str {
         match self {
-            Feature::Eco => "Eco: snow and Santa come by every 2 minutes",
-            Feature::FallingSnow => "Falling snow",
-            Feature::SmoothSnow => "Smooth snowfall (switch off on old Macs)",
-            Feature::TrueWinter => "True Winter: 160 real snowflake shapes",
-            Feature::SnowOnWindows => "Snow on windows",
-            Feature::SnowPilesUp => "Snow from one window piles up on another",
-            Feature::SnowOnDock => "Snow on the Dock",
-            Feature::Elf => "Elf in the corner (click it to sweep snow)",
-            Feature::House => "Gingerbread house for the elf (shows the battery)",
-            Feature::Notes => "Notes on baubles at the top of the screen",
-            Feature::SnowAtBottom => "Snow at the bottom of the screen",
-            Feature::Snowballs => "Snowballs and snowmen (hold ⌥ and drag snow)",
-            Feature::Sleigh => "Santa's sleigh",
-            Feature::Lights => "Screenshot lights",
-            Feature::DirectScreenshots => "Screenshots go straight to the lights",
-            Feature::ControlCenter => "Tinsel on Control Center",
-            Feature::TagBulbs => "Bulbs for tags on the desktop (asks for access to Finder)",
-            Feature::BlinkingFolders => "Blinking lights on folders on the desktop",
+            Feature::Eco => "🔋 Eco: snow and Santa come by every 2 minutes",
+            Feature::FallingSnow => "🌨 Falling snow",
+            Feature::SmoothSnow => "🎞 Smooth snowfall (switch off on old Macs)",
+            Feature::TrueWinter => "🔬 True Winter: 160 real snowflake shapes",
+            Feature::SnowOnWindows => "💻 Snow on windows",
+            Feature::SnowPilesUp => "🗻 Snow from one window piles up on another",
+            Feature::SnowOnDock => "🗂 Snow on the Dock",
+            Feature::Elf => "🧝 Elf in the corner (click it to sweep snow)",
+            Feature::House => "🏠 Gingerbread house for the elf (shows the battery)",
+            Feature::Notes => "📝 Notes on baubles at the top of the screen",
+            Feature::SnowAtBottom => "⬇️ Snow at the bottom of the screen",
+            Feature::Snowballs => "⛄ Snowballs and snowmen (hold ⌥ and drag snow)",
+            Feature::Sleigh => "🎅 Santa's sleigh",
+            Feature::Lights => "💡 Screenshot lights",
+            Feature::DirectScreenshots => "📌 Screenshots go straight to the lights",
+            Feature::ControlCenter => "🎀 Tinsel on Control Center",
+            Feature::TagBulbs => "🏷 Bulbs for tags on the desktop (asks for access to Finder)",
+            Feature::BlinkingFolders => "📁 Blinking lights on folders on the desktop",
         }
     }
 

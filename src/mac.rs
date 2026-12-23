@@ -520,7 +520,7 @@ struct App {
     last_tick: Instant,
     last_scan: Option<Instant>,
     toggle_item: Retained<NSButton>,
-    /// The switches in the menu, in the order of [`Feature::ALL`].
+    /// The switches in the menu, in the order of [`Feature::all`].
     feature_items: Vec<Retained<NSButton>>,
     /// The choices of how much snow falls, in the order of [`AMOUNTS`].
     amount_items: Vec<Retained<NSButton>>,
@@ -582,7 +582,7 @@ define_class!(
 
         #[unsafe(method(toggleFeature:))]
         fn toggle_feature(&self, sender: &NSButton) {
-            if let Some(&feature) = Feature::ALL.get(sender.tag() as usize) {
+            if let Some(feature) = Feature::all().nth(sender.tag() as usize) {
                 feature.set_enabled(!feature.enabled());
                 with_app(App::apply_features);
             }
@@ -702,25 +702,36 @@ impl App {
         };
         let toggle_item = check(&menu, "Snow", sel!(toggleSnow:), 0);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        // An item without an action of its own, to open the submenu.
-        let amounts = NSMenu::new(mtm);
-        let amount = NSMenuItem::new(mtm);
-        amount.setTitle(ns_string!("Amount of falling snow"));
-        amount.setSubmenu(Some(&amounts));
-        menu.addItem(&amount);
-        let amount_items = (0..)
-            .zip(AMOUNTS)
-            .map(|(i, (_, title))| check(&amounts, title, sel!(setAmount:), i))
-            .collect();
-        let feature_items = (0..)
-            .zip(Feature::ALL)
-            .map(|(i, feature)| check(&menu, feature.title(), sel!(toggleFeature:), i))
-            .collect();
+        // An item without an action of its own: a heading, or to open a submenu.
+        let heading = |menu: &NSMenu, title: &str| {
+            let item = NSMenuItem::new(mtm);
+            item.setTitle(&NSString::from_str(title));
+            menu.addItem(&item);
+            item
+        };
+        let mut amount_items = Vec::new();
+        let mut feature_items = Vec::new();
+        for (title, features) in Feature::GROUPS {
+            let group = NSMenu::new(mtm);
+            heading(&menu, title).setSubmenu(Some(&group));
+            for feature in features {
+                let tag = feature_items.len() as isize;
+                let action = sel!(toggleFeature:);
+                feature_items.push(check(&group, feature.title(), action, tag));
+            }
+            if title == prefs::FALLING_SNOW {
+                group.addItem(&NSMenuItem::separatorItem(mtm));
+                heading(&group, "How much snow falls");
+                for (tag, (_, title)) in (0..).zip(AMOUNTS) {
+                    amount_items.push(check(&group, title, sel!(setAmount:), tag));
+                }
+            }
+        }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        item(&menu, "New note…", sel!(newNote:), "n");
-        item(&menu, "Settings…", sel!(openSettings:), ",");
+        item(&menu, "📝 New note…", sel!(newNote:), "n");
+        item(&menu, "⚙️ Settings…", sel!(openSettings:), ",");
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        item(&menu, "Quit", sel!(quitSnow:), "q");
+        item(&menu, "🚪 Quit", sel!(quitSnow:), "q");
 
         let status_item =
             NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
@@ -813,7 +824,7 @@ impl App {
             }
         };
         self.toggle_item.setState(state(self.snowing));
-        for (item, feature) in self.feature_items.iter().zip(Feature::ALL) {
+        for (item, feature) in self.feature_items.iter().zip(Feature::all()) {
             item.setState(state(feature.enabled()));
         }
         let lights = Feature::Lights.enabled();
