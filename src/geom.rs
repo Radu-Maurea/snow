@@ -17,7 +17,7 @@
 //
 // On non-Windows hosts `main` is empty, so this platform-independent core has
 // no non-test consumers there.
-#![cfg_attr(not(windows), allow(dead_code))]
+#![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
 /// An axis-aligned rectangle in monitor-local pixel coordinates.
 ///

@@ -4,9 +4,8 @@
 //! holds no Win32 or Slint types, so the whole data model, the
 //! intensity->density mapping, the display-selection logic and the pause-scope
 //! decision are exercised directly by host `cargo test`. Only the tiny bit that
-//! resolves and reads/writes the on-disk file is Windows-specific, and it is
-//! `cfg(windows)`-gated at the item level so it is simply absent from host
-//! builds.
+//! resolves and reads/writes the on-disk file is gated to the platforms the app
+//! runs on (Windows and macOS).
 //!
 //! # Persisted shape
 //!
@@ -15,18 +14,17 @@
 //! to its [`Default`]. The first-run defaults are intensity = Medium, all
 //! displays selected, and pause scope = "that display" (today's behavior).
 //!
-//! # On-disk location (Windows)
+//! # On-disk location
 //!
 //! The config lives at `%APPDATA%\snow\config.toml`. The path is resolved via
 //! the [`directories`] crate's `ProjectDirs::from("", "", "snow")`, whose
 //! `config_dir()` returns `%APPDATA%\snow` (the Roaming AppData folder) on
-//! Windows. Resolution, reading and writing are all `cfg(windows)`-gated; the
+//! Windows and `~/Library/Application Support/snow` on macOS. The
 //! (de)serialization and defaults are platform-independent and host-tested.
 //
-// On non-Windows hosts `main` is empty and the Windows path/load/save fns are
-// compiled out, so the only non-test consumer of this module is absent there
+// On other hosts `main` is empty and the path/load/save fns are compiled out, so the only non-test consumer of this module is absent there
 // (matching sim.rs / geom.rs).
-#![cfg_attr(not(windows), allow(dead_code))]
+#![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
 use serde::{Deserialize, Serialize};
 
@@ -266,19 +264,20 @@ pub fn overlays_hidden(scope: PauseScope, covered: &[bool]) -> Vec<bool> {
     }
 }
 
-/// Windows-only on-disk path, load and save. Resolution is `cfg(windows)`-gated
-/// because `%APPDATA%` only exists on Windows; the serialization these call is
-/// the platform-independent code above.
-#[cfg(windows)]
+/// On-disk path, load and save; the serialization these call is the
+/// platform-independent code above.
+#[cfg(any(windows, target_os = "macos"))]
 mod platform {
     use super::{DisplaySelection, Settings};
     use std::path::PathBuf;
 
-    /// The full path to the settings file, `%APPDATA%\snow\config.toml`.
+    /// The full path to the settings file, `config.toml` in the per-user
+    /// config directory.
     ///
     /// Resolved via `directories::ProjectDirs::from("", "", "snow")`, whose
-    /// `config_dir()` is `%APPDATA%\snow` (Roaming AppData) on Windows. Returns
-    /// `None` only if the home/AppData directory can not be determined.
+    /// `config_dir()` is `%APPDATA%\snow` (Roaming AppData) on Windows and
+    /// `~/Library/Application Support/snow` on macOS. Returns `None` only if
+    /// the home/AppData directory can not be determined.
     pub fn config_path() -> Option<PathBuf> {
         directories::ProjectDirs::from("", "", "snow")
             .map(|dirs| dirs.config_dir().join("config.toml"))
@@ -312,7 +311,7 @@ mod platform {
         let path = config_path().ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                "could not resolve the %APPDATA%\\snow config directory",
+                "could not resolve the snow config directory",
             )
         })?;
         if let Some(parent) = path.parent() {
@@ -325,10 +324,10 @@ mod platform {
     }
 }
 
-// Re-export the Windows load/save API at the module root, consumed by the
+// Re-export the load/save API at the module root, consumed by the
 // settings window (save) and the startup load in src/app.rs. `config_path`
 // stays module-private: it is an implementation detail of load/save.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 pub use platform::{load, save};
 
 #[cfg(test)]

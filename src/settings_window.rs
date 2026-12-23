@@ -1,9 +1,13 @@
-//! The Slint settings window (Windows-only).
+//! The Slint settings window, shared by the Windows and macOS front ends.
 //!
 //! This module owns every use of Slint in the app. It builds the display
 //! picker model from the real monitor bounds, seeds the controls from the
 //! persisted [`config::Settings`], wires the window's callbacks, and hands the
 //! chosen settings back to the engine when the user clicks Apply or OK.
+//!
+//! On macOS AppKit and Slint already share the main thread's event loop, so
+//! [`crate::mac`] just calls [`create`] and shows the window. The rest of this
+//! page is about Windows.
 //!
 //! # Threading (why this runs on its own thread)
 //!
@@ -86,6 +90,7 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 /// startup errors; a non-fatal save failure gets a proportionate, non-modal-to-
 /// the-engine warning box shown from this settings thread (its own event loop),
 /// plus an `OutputDebugStringW` line for logs. A successful save is silent.
+#[cfg(windows)]
 fn save_with_feedback(settings: &Settings) {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::HWND;
@@ -113,6 +118,32 @@ fn save_with_feedback(settings: &Settings) {
             MB_OK | MB_ICONWARNING | MB_TOPMOST,
         );
     }
+}
+
+/// Persist `settings`, surfacing a write failure instead of swallowing it. The
+/// notice is shown by the system, outside this process's event loop.
+#[cfg(target_os = "macos")]
+fn save_with_feedback(settings: &Settings) {
+    use objc2_core_foundation::{kCFUserNotificationCautionAlertLevel, CFString, CFUserNotification};
+
+    let Err(err) = crate::config::save(settings) else {
+        return;
+    };
+    let title = CFString::from_static_str("snow: settings not saved");
+    let text = CFString::from_str(&format!(
+        "Your choices are applied for this session but will not be remembered \
+         after you quit.\n\nReason: {err}"
+    ));
+    CFUserNotification::display_notice(
+        0.0,
+        kCFUserNotificationCautionAlertLevel,
+        None,
+        None,
+        None,
+        Some(&title),
+        Some(&text),
+        None,
+    );
 }
 
 /// Map an [`Intensity`] to the `0..3` the `.slint` intensity selector uses.
@@ -280,23 +311,19 @@ fn commit_settings(
     *last_applied.borrow_mut() = settings;
 }
 
-/// Create, seed and run the settings window on the current thread, blocking in
-/// Slint's event loop until the user closes it (OK or Cancel).
+/// Create and seed the settings window and wire its callbacks. The caller shows
+/// it.
 ///
 /// `monitors` is the current enumeration (its order defines the display
 /// indices), `current` seeds the controls, and `tx` carries the chosen
-/// [`Settings`] back to the engine on Apply/OK. Called from the dedicated
-/// thread the owner window spawns; see the module docs for why Slint runs off
-/// the main Win32 thread.
+/// [`Settings`] back to the engine on Apply/OK.
 ///
-/// Returns `Err` only if the Slint window can not be created or its event loop
-/// fails to start; the caller logs/ignores it and clears the single-window
-/// guard regardless.
-pub fn run(
+/// Returns `Err` only if the Slint window can not be created.
+pub fn create(
     monitors: Vec<PreviewMonitor>,
     current: Settings,
     tx: Sender<Settings>,
-) -> Result<(), slint::PlatformError> {
+) -> Result<SettingsWindow, slint::PlatformError> {
     let window = SettingsWindow::new()?;
 
     // Seed the simple selectors.
@@ -368,5 +395,21 @@ pub fn run(
         });
     }
 
-    window.run()
+    Ok(window)
+}
+
+/// Create the window (see [`create`]) and block in Slint's event loop on the
+/// current thread until the user closes it (OK or Cancel). Called from the
+/// dedicated thread the owner window spawns; see the module docs for why Slint
+/// runs off the main Win32 thread.
+///
+/// The caller logs/ignores an error and clears the single-window guard
+/// regardless.
+#[cfg(windows)]
+pub fn run(
+    monitors: Vec<PreviewMonitor>,
+    current: Settings,
+    tx: Sender<Settings>,
+) -> Result<(), slint::PlatformError> {
+    create(monitors, current, tx)?.run()
 }

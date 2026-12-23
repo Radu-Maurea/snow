@@ -1,0 +1,599 @@
+//! Platform-independent software rasterizer for the snow.
+//!
+//! [`Painter`] draws the simulation's [`Renderable`] items into a plain
+//! top-down, premultiplied BGRA pixel slice. Each platform's front end owns the
+//! memory behind that slice and puts it on screen: a GDI DIB section on Windows
+//! (`render.rs`), an `IOSurface` on macOS (`mac.rs`).
+
+// Unused on hosts with no front end, like sim.rs / geom.rs.
+#![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+
+use crate::geom::Rect;
+use crate::sim::{Renderable, SnowField};
+
+/// One premultiplied BGRA pixel (little-endian byte order: blue,
+/// green, red, alpha).
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub struct Bgra {
+    b: u8,
+    g: u8,
+    r: u8,
+    a: u8,
+}
+
+/// Draws frames into one pixel buffer, remembering what it drew so the next
+/// frame clears only that. Use one `Painter` per buffer.
+pub struct Painter {
+    width: i32,
+    height: i32,
+    /// Boxes drawn into during the last frame; `begin_frame` clears only these.
+    drawn: Vec<PixelBox>,
+    /// Set when the buffer is new, so the next `begin_frame` clears all of it.
+    needs_full_clear: bool,
+    /// The field's window rectangles for this frame, frontmost first.
+    windows: Vec<Rect>,
+    /// The windows in front of the item being drawn that overlap it. Reused
+    /// between items to avoid allocating per flake.
+    clip: Vec<Rect>,
+}
+
+/// A pixel box `[x0, x1) x [y0, y1)`, not yet clipped to the buffer.
+#[derive(Clone, Copy)]
+struct PixelBox {
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+}
+
+impl Painter {
+    /// A painter for a fresh buffer of `width * height` pixels (each at least
+    /// 1), with no padding between rows.
+    pub fn new(width: i32, height: i32) -> Self {
+        Self {
+            width: width.max(1),
+            height: height.max(1),
+            drawn: Vec::new(),
+            needs_full_clear: true,
+            windows: Vec::new(),
+            clip: Vec::new(),
+        }
+    }
+
+    /// Clear last frame's drawing back to fully transparent. Start of a frame.
+    ///
+    /// Only the boxes recorded by the previous [`draw`](Self::draw) are
+    /// cleared, which is a small fraction of the screen for sparse snow.
+    pub fn begin_frame(&mut self, buf: &mut [Bgra]) {
+        const CLEAR: Bgra = Bgra {
+            b: 0,
+            g: 0,
+            r: 0,
+            a: 0,
+        };
+        let (width, height) = (self.width, self.height);
+        let full = std::mem::take(&mut self.needs_full_clear);
+        let drawn = std::mem::take(&mut self.drawn);
+        if full {
+            buf.fill(CLEAR);
+        } else {
+            for b in &drawn {
+                let (x0, x1) = (b.x0.clamp(0, width), b.x1.clamp(0, width));
+                let (y0, y1) = (b.y0.clamp(0, height), b.y1.clamp(0, height));
+                if x0 >= x1 {
+                    continue;
+                }
+                for y in y0..y1 {
+                    let row = (y * width) as usize;
+                    buf[row + x0 as usize..row + x1 as usize].fill(CLEAR);
+                }
+            }
+        }
+        // Reuse the allocation for this frame's boxes.
+        self.drawn = drawn;
+        self.drawn.clear();
+    }
+
+    /// Rasterize every renderable item in `field` into the buffer.
+    pub fn draw(&mut self, buf: &mut [Bgra], field: &SnowField) {
+        let (width, height) = (self.width, self.height);
+        self.windows.clear();
+        self.windows.extend(field.window_rects());
+        let all = self.windows.len();
+        for item in field.renderables() {
+            match item {
+                Renderable::Flake {
+                    pos,
+                    radius,
+                    crystal,
+                    angle,
+                } => {
+                    let r = flake_extent(radius, crystal);
+                    select_clip(
+                        &mut self.clip,
+                        &self.windows[..all],
+                        (pos.x - r, pos.y - r, pos.x + r + 1.0, pos.y + r + 1.0),
+                    );
+                    let drawn = if crystal {
+                        draw_crystal(buf, width, height, &self.clip, pos.x, pos.y, r, angle)
+                    } else {
+                        draw_flake(buf, width, height, &self.clip, pos.x, pos.y, radius)
+                    };
+                    self.drawn.push(drawn);
+                }
+                Renderable::Pile {
+                    left,
+                    right,
+                    top_y,
+                    base_y,
+                    left_top_y,
+                    right_top_y,
+                    behind,
+                    anchor_x,
+                    full_height,
+                    window_edges,
+                } => {
+                    let crest = top_y.min(left_top_y).min(right_top_y) - PILE_UNEVENNESS_PX - 1.0;
+                    select_clip(
+                        &mut self.clip,
+                        &self.windows[..behind.min(all)],
+                        (left, crest, right, base_y + LARGE_CORNER_RADIUS + 1.0),
+                    );
+                    self.drawn.extend(draw_pile(
+                        buf,
+                        width,
+                        height,
+                        &self.clip,
+                        left,
+                        right,
+                        top_y,
+                        base_y,
+                        left_top_y,
+                        right_top_y,
+                        anchor_x,
+                        full_height,
+                        window_edges,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// An unpremultiplied RGB colour.
+#[derive(Clone, Copy)]
+struct Rgb(f32, f32, f32);
+
+impl Rgb {
+    fn lerp(self, other: Rgb, t: f32) -> Rgb {
+        Rgb(
+            lerp(self.0, other.0, t),
+            lerp(self.1, other.1, t),
+            lerp(self.2, other.2, t),
+        )
+    }
+}
+
+/// Bright, faintly cool white for flakes and the crest of a pile.
+const SNOW_WHITE: Rgb = Rgb(250.0, 252.0, 255.0);
+
+/// Pale icy blue for crystals.
+const CRYSTAL_BLUE: Rgb = Rgb(214.0, 236.0, 255.0);
+
+/// Soft blue-lavender shade at the bottom of a pile, where it sits in its own
+/// shadow.
+const PILE_SHADE: Rgb = Rgb(190.0, 210.0, 240.0);
+
+/// Blend one sample of colour `rgb` into `buf` at `(x, y)` with coverage
+/// `alpha` in `0..=1`, using premultiplied source-over compositing so
+/// overlapping flakes build up smoothly.
+///
+/// `buf` must be the current frame's pixel slice of exactly `width * height`
+/// entries (laid out row-major, top-down). Bounds are checked against
+/// `width`/`height`; the slice is never re-derived per call.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn blend(
+    buf: &mut [Bgra],
+    width: i32,
+    height: i32,
+    clip: &[Rect],
+    x: i32,
+    y: i32,
+    rgb: Rgb,
+    alpha: f32,
+) {
+    if x < 0 || y < 0 || x >= width || y >= height {
+        return;
+    }
+    // Hidden behind a window in front of this item.
+    if clip
+        .iter()
+        .any(|r| r.contains(x as f32 + 0.5, y as f32 + 0.5))
+    {
+        return;
+    }
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let idx = (y as usize) * (width as usize) + (x as usize);
+    if idx >= buf.len() {
+        return;
+    }
+    let dst = buf[idx];
+    // out = src + dst * (1 - src_a)   (premultiplied source-over)
+    let inv = 1.0 - a;
+    let over = |s: f32, d: u8| -> u8 { (s * a + d as f32 * inv).round().min(255.0) as u8 };
+    buf[idx] = Bgra {
+        b: over(rgb.2, dst.b),
+        g: over(rgb.1, dst.g),
+        r: over(rgb.0, dst.r),
+        a: over(255.0, dst.a),
+    };
+}
+
+/// Half the size, in pixels, of the box a flake of `radius` draws into.
+fn flake_extent(radius: f32, crystal: bool) -> f32 {
+    let r = radius.max(0.5);
+    if crystal {
+        r * 2.2 + 1.0
+    } else {
+        r * FLAKE_GLOW
+    }
+}
+
+/// How far, as a multiple of a round flake's radius, its soft glow reaches.
+const FLAKE_GLOW: f32 = 1.6;
+
+/// Draw a round flake into `buf`: a bright core inside `radius` with a faint
+/// glow fading out to [`FLAKE_GLOW`] times the radius.
+fn draw_flake(
+    buf: &mut [Bgra],
+    width: i32,
+    height: i32,
+    clip: &[Rect],
+    cx: f32,
+    cy: f32,
+    radius: f32,
+) -> PixelBox {
+    let r = radius.max(0.5);
+    let reach = r * FLAKE_GLOW;
+    let min_x = (cx - reach).floor() as i32;
+    let max_x = (cx + reach).ceil() as i32;
+    let min_y = (cy - reach).floor() as i32;
+    let max_y = (cy + reach).ceil() as i32;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            let a = if d <= r {
+                // Solid core with an anti-aliased rim.
+                0.95 - 0.35 * smoothstep(r * 0.4, r, d)
+            } else if d <= reach {
+                // Glow: from the rim's alpha down to nothing.
+                0.6 * (1.0 - smoothstep(r, reach, d)).powi(2)
+            } else {
+                continue;
+            };
+            blend(buf, width, height, clip, x, y, SNOW_WHITE, a);
+        }
+    }
+    PixelBox {
+        x0: min_x,
+        y0: min_y,
+        x1: max_x + 1,
+        y1: max_y + 1,
+    }
+}
+
+/// Draw a six-armed snow crystal of half-size `reach` turned by `angle`
+/// radians: three anti-aliased bars through the centre, tapering toward their
+/// tips, with a small bright hub.
+#[allow(clippy::too_many_arguments)]
+fn draw_crystal(
+    buf: &mut [Bgra],
+    width: i32,
+    height: i32,
+    clip: &[Rect],
+    cx: f32,
+    cy: f32,
+    reach: f32,
+    angle: f32,
+) -> PixelBox {
+    let min_x = (cx - reach).floor() as i32;
+    let max_x = (cx + reach).ceil() as i32;
+    let min_y = (cy - reach).floor() as i32;
+    let max_y = (cy + reach).ceil() as i32;
+    let arm = reach - 1.0;
+    let axes: [(f32, f32); 3] = std::array::from_fn(|i| {
+        let a = angle + i as f32 * std::f32::consts::FRAC_PI_3;
+        (a.cos(), a.sin())
+    });
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let d = (dx * dx + dy * dy).sqrt();
+            if d > reach {
+                continue;
+            }
+            // Coverage of the nearest arm: distance across the bar, faded
+            // toward the tip.
+            let mut a: f32 = 0.0;
+            for &(ux, uy) in &axes {
+                let along = (dx * ux + dy * uy).abs();
+                let across = (dx * uy - dy * ux).abs();
+                let half_width = 0.75 * (1.0 - 0.5 * (along / arm).min(1.0));
+                let cover = (half_width + 0.5 - across).clamp(0.0, 1.0)
+                    * (1.0 - smoothstep(arm * 0.7, arm + 0.5, along));
+                a = a.max(cover);
+            }
+            // Bright hub.
+            a = a.max(1.0 - smoothstep(0.6, 1.6, d));
+            if a > 0.0 {
+                let rgb = SNOW_WHITE.lerp(CRYSTAL_BLUE, (d / arm).min(1.0));
+                blend(buf, width, height, clip, x, y, rgb, a * 0.95);
+            }
+        }
+    }
+    PixelBox {
+        x0: min_x,
+        y0: min_y,
+        x1: max_x + 1,
+        y1: max_y + 1,
+    }
+}
+
+/// Peak amplitude, in pixels, of the gentle per-column surface unevenness added
+/// to a pile crest. Deliberately sub-pixel-ish (about one pixel) so the dusting
+/// still reads as a smooth, thin surface rather than a noisy snowbank. Set to
+/// `0.0` to render a perfectly smooth crest.
+const PILE_UNEVENNESS_PX: f32 = 2.5;
+
+/// Opacity of the solid body of a pile.
+const PILE_BODY_ALPHA: f32 = 0.97;
+
+/// Depth, in pixels, of the bright band along the crest of a pile before the
+/// colour starts shading toward [`PILE_SHADE`].
+const PILE_HIGHLIGHT_PX: f32 = 2.0;
+
+/// Corner radii of plain windows and of windows with a toolbar. macOS does not
+/// say which one a window has, so snow lies on the smaller curve and droops to
+/// the larger one: never a gap, at worst a little snow over the corner. Zero
+/// elsewhere, which draws a straight base.
+const CORNER_RADIUS: f32 = if cfg!(target_os = "macos") { 16.0 } else { 0.0 };
+const LARGE_CORNER_RADIUS: f32 = if cfg!(target_os = "macos") { 26.0 } else { 0.0 };
+
+/// How far the outline of a window with corners of `radius` lies below its top
+/// edge, `inset` pixels in from its side.
+fn corner_drop(radius: f32, inset: f32) -> f32 {
+    let from_center = (radius - inset).clamp(0.0, radius);
+    radius - (radius * radius - from_center * from_center).sqrt()
+}
+
+/// Draw a settled pile span into `buf` as a shaded snow surface whose top
+/// is continuous across bucket seams and softly anti-aliased.
+///
+/// # Approach: neighbour-interpolated crest with sub-pixel top coverage
+///
+/// `renderables()` yields one [`Renderable::Pile`] per accumulation bucket, so
+/// a single call cannot see its neighbours on its own. Rather than feather the
+/// seams blindly (option *a*), the sim now hands each span the pile-surface y at
+/// the centres of its left and right neighbours (`left_top_y` / `right_top_y`),
+/// a minimal read-only extension of the sim->render contract that keeps `sim`
+/// the sole owner of heights (option *b*). For every column in the span this
+/// function linearly interpolates the surface y between this bucket's centre
+/// (`top_y`) and the relevant neighbour's centre, so adjacent buckets of
+/// differing height join with a smooth slope instead of a vertical staircase
+/// step.
+///
+/// On top of the interpolated surface a small deterministic per-column
+/// perturbation ([`PILE_UNEVENNESS_PX`]) adds gentle realism. The top edge is
+/// anti-aliased by fractional vertical coverage: the pixel the sub-pixel
+/// surface falls inside gets partial alpha proportional to how much of it the
+/// snow covers, so the crest is soft rather than a hard line. The surface is
+/// clamped so it never draws above `y = 0` or below `base_y`.
+#[allow(clippy::too_many_arguments)]
+fn draw_pile(
+    buf: &mut [Bgra],
+    width: i32,
+    height: i32,
+    clip: &[Rect],
+    left: f32,
+    right: f32,
+    top_y: f32,
+    base_y: f32,
+    left_top_y: f32,
+    right_top_y: f32,
+    anchor_x: f32,
+    full_height: f32,
+    window_edges: Option<(f32, f32)>,
+) -> Option<PixelBox> {
+    let x0 = left.floor() as i32;
+    let x1 = right.ceil() as i32;
+    // A window reaching above this display has its snow off-screen.
+    if x1 <= x0 || base_y <= 0.0 {
+        return None;
+    }
+    // Bucket centre and the two neighbour centres (one bucket width away).
+    let bucket_w = right - left;
+    if bucket_w <= 0.0 {
+        return None;
+    }
+    let center = (left + right) * 0.5;
+    let (mut min_row, mut max_row) = (i32::MAX, i32::MIN);
+
+    for x in x0..x1 {
+        let px = x as f32 + 0.5;
+        // Interpolate the surface between this centre and the neighbour on the
+        // side `px` lies on. `t` is 0 at the centre and 1 at the neighbour
+        // centre (one bucket width away), clamped so the span never reaches
+        // past the midpoint between centres before the neighbour's own span
+        // takes over.
+        let surface = if px <= center {
+            let t = ((center - px) / bucket_w).clamp(0.0, 0.5);
+            lerp(top_y, left_top_y, t)
+        } else {
+            let t = ((px - center) / bucket_w).clamp(0.0, 0.5);
+            lerp(top_y, right_top_y, t)
+        };
+
+        // Soft lumps, keyed off the column within the surface so they are
+        // stable frame to frame, seam-free and move with the window. A thin,
+        // fresh dusting is smoother; lumps grow in as the pile fills out.
+        let depth = (base_y - surface).max(0.0);
+        let lumpiness = (depth / full_height.max(1.0)).min(1.0);
+        let surface = surface + pile_wobble(px - anchor_x) * lumpiness;
+
+        // Bend the snow around the window's rounded corners, drooping further
+        // where there is enough of it.
+        let inset = window_edges.map_or(f32::MAX, |(l, r)| (px - l).min(r - px));
+        let drop = corner_drop(CORNER_RADIUS, inset);
+        let thickness = (base_y - surface).max(0.0);
+        let droop = corner_drop(LARGE_CORNER_RADIUS, inset).min(drop + thickness * 3.0);
+        let surface = surface + drop;
+        let base_y = base_y + if thickness > 0.0 { droop } else { drop };
+        let y_end = base_y.ceil() as i32;
+
+        // Keep the crest on-screen and never below the base.
+        let surface = surface.clamp(0.0, base_y);
+        if surface >= base_y {
+            continue;
+        }
+
+        // Anti-aliased top: the row the sub-pixel surface falls inside gets
+        // coverage equal to the fraction of that pixel below the surface line.
+        let top_row = surface.floor() as i32;
+        min_row = min_row.min(top_row);
+        max_row = max_row.max(y_end);
+        let coverage = 1.0 - (surface - surface.floor());
+        blend(buf, width, height, clip, x, top_row, SNOW_WHITE, coverage * PILE_BODY_ALPHA);
+
+        // Solid body from the next row down to the base: bright along the
+        // crest, shading to a soft icy blue toward the bottom.
+        let body = (base_y - surface - PILE_HIGHLIGHT_PX).max(1.0);
+        for y in top_row + 1..y_end {
+            let t = ((y as f32 + 0.5 - surface - PILE_HIGHLIGHT_PX) / body).clamp(0.0, 1.0);
+            let rgb = SNOW_WHITE.lerp(PILE_SHADE, t * t * 0.85);
+            blend(buf, width, height, clip, x, y, rgb, PILE_BODY_ALPHA);
+        }
+    }
+    (min_row < max_row).then_some(PixelBox {
+        x0,
+        y0: min_row,
+        x1,
+        y1: max_row,
+    })
+}
+
+/// Fill `out` with the windows from `front` that overlap the box
+/// `(x0, y0, x1, y1)`. Only those can hide any pixel of the item being drawn,
+/// so the per-pixel test stays short.
+fn select_clip(out: &mut Vec<Rect>, front: &[Rect], (x0, y0, x1, y1): (f32, f32, f32, f32)) {
+    out.clear();
+    out.extend(front.iter().filter(|r| r.overlaps(x0, y0, x1, y1)));
+}
+
+/// Linear interpolation between `a` and `b` by fraction `t`.
+#[inline]
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
+}
+
+/// Deterministic lumps for column `u` (pixels from the surface's left edge),
+/// in pixels, peaking at about [`PILE_UNEVENNESS_PX`]. Three incommensurate
+/// sines give soft, irregular mounds without an obvious repeat; it depends
+/// only on the column, so it is continuous across bucket seams and travels
+/// with a dragged window.
+#[inline]
+fn pile_wobble(u: f32) -> f32 {
+    if PILE_UNEVENNESS_PX == 0.0 {
+        return 0.0;
+    }
+    let w = (u * 0.21).sin() * 0.5 + (u * 0.083 + 1.3).sin() * 0.35 + (u * 0.47 + 0.7).sin() * 0.15;
+    w * PILE_UNEVENNESS_PX
+}
+
+/// Hermite smoothstep of `x` between `e0` and `e1`.
+#[inline]
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::Config;
+
+    #[test]
+    fn frame_draws_snow_and_next_begin_clears_it() {
+        let (w, h) = (320, 200);
+        let mut field = SnowField::new_seeded(w as f32, h as f32, Config::default(), 7);
+        for _ in 0..120 {
+            field.step(1.0 / 60.0);
+        }
+        // A new buffer may hold garbage: the first frame must clear all of it.
+        let dirt = Bgra { b: 9, g: 9, r: 9, a: 9 };
+        let mut buf = vec![dirt; (w * h) as usize];
+        let mut painter = Painter::new(w, h);
+        painter.begin_frame(&mut buf);
+        assert!(buf.iter().all(|p| p.a == 0));
+        painter.draw(&mut buf, &field);
+        assert!(buf.iter().any(|p| p.a > 200));
+        // Premultiplied: no channel may exceed alpha.
+        assert!(buf.iter().all(|p| p.b.max(p.g).max(p.r) <= p.a));
+        painter.begin_frame(&mut buf);
+        assert!(buf.iter().all(|p| p.a == 0));
+    }
+
+    /// macOS's "show desktop" slides windows, and their snow, off the top.
+    #[test]
+    fn snow_on_a_window_moved_above_the_display_is_skipped() {
+        let (w, h) = (320, 200);
+        let mut field = SnowField::new_seeded(w as f32, h as f32, Config::default(), 7);
+        let mut buf = vec![Bgra { b: 0, g: 0, r: 0, a: 0 }; (w * h) as usize];
+        let mut painter = Painter::new(w, h);
+        for top in [100, -971] {
+            field.set_windows(&[crate::sim::Window {
+                id: 1,
+                rect: Rect::new(10, top, 300, top + 1000),
+            }]);
+            for _ in 0..600 {
+                field.step(1.0 / 60.0);
+                painter.begin_frame(&mut buf);
+                painter.draw(&mut buf, &field);
+            }
+        }
+    }
+
+    #[test]
+    fn window_snow_hugs_the_corners() {
+        let (w, h) = (320, 200);
+        let mut field = SnowField::new_seeded(w as f32, h as f32, Config::default(), 7);
+        let rect = Rect::new(40, 100, 280, 190);
+        field.set_windows(&[crate::sim::Window { id: 1, rect }]);
+        for _ in 0..1200 {
+            field.step(1.0 / 60.0);
+        }
+        let mut buf = vec![Bgra { b: 0, g: 0, r: 0, a: 0 }; (w * h) as usize];
+        Painter::new(w, h).draw(&mut buf, &field);
+        // Lowest snowy row of each column, against the window's outline there.
+        let snow_bottom = |x: i32| {
+            (0..rect.bottom - 20)
+                .rev()
+                .find(|y| buf[(y * w + x) as usize].a > 128)
+        };
+        for x in rect.left + 6..rect.right - 6 {
+            let inset = (x - rect.left).min(rect.right - 1 - x) as f32 + 0.5;
+            let outline = rect.top as f32 + corner_drop(CORNER_RADIUS, inset);
+            let bottom = snow_bottom(x).expect("snow along the whole top") as f32 + 1.0;
+            assert!(bottom >= outline - 0.5, "gap at column {x}");
+            let lowest = rect.top as f32 + corner_drop(LARGE_CORNER_RADIUS, inset);
+            assert!(bottom <= lowest + 1.0, "snow too low at column {x}");
+        }
+    }
+}

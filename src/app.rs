@@ -483,7 +483,6 @@ fn advance_and_render(
     state.field.step(dt);
 
     if let Some(renderer) = state.renderer.as_mut() {
-        renderer.begin_frame();
         renderer.draw(&state.field);
         let _ = renderer.end_frame(monitor.bounds.left, monitor.bounds.top);
     }

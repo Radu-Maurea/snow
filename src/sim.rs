@@ -29,7 +29,7 @@
 //
 // On non-Windows hosts `main` is empty, so this platform-independent core has
 // no non-test consumers there.
-#![cfg_attr(not(windows), allow(dead_code))]
+#![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
 use crate::geom::{Rect, Vec2};
 
@@ -214,6 +214,9 @@ pub enum Renderable {
         /// Full height of a settled pile, in pixels, so the renderer can make
         /// a thin, fresh dusting smoother than a full one.
         full_height: f32,
+        /// The left and right edges of the window this pile rests on, so the
+        /// renderer can follow its rounded corners. `None` for the floor.
+        window_edges: Option<(f32, f32)>,
     },
 }
 
@@ -384,6 +387,7 @@ impl SnowField {
 
     /// Set the desktop floor (monitor-local y), e.g. the top of the taskbar.
     /// A value outside `(0, height]` falls back to the bottom of the field.
+    #[cfg_attr(target_os = "macos", allow(dead_code))] // The Dock is no floor.
     pub fn set_floor(&mut self, y: f32) {
         self.floor = if y > 0.0 && y <= self.height {
             y
@@ -855,6 +859,7 @@ impl SnowField {
                 behind: all,
                 anchor_x: 0.0,
                 full_height,
+                window_edges: None,
             })
         });
 
@@ -892,6 +897,7 @@ impl SnowField {
                         behind: i,
                         anchor_x: w.rect.left as f32,
                         full_height,
+                        window_edges: Some((w.rect.left as f32, w.rect.right as f32)),
                     })
                 })
             });

@@ -1,6 +1,6 @@
 # snow
 
-An efficient Windows 11 desktop snow overlay written in Rust.
+An efficient desktop snow overlay for Windows 11 and macOS, written in Rust.
 
 `snow` paints falling snow over your desktop. Flakes drift down from the top of
 every display, pass behind your open windows, gather on the windows' top edges
@@ -37,6 +37,25 @@ snowing and goes fully idle (near 0% CPU) when paused.
   layered window sized to its exact bounds. The process declares
   `PER_MONITOR_AWARE_V2` DPI awareness so sizes are in true physical pixels and
   mixed-DPI setups render correctly.
+
+## macOS
+
+Needs a stable Rust toolchain and the Xcode command line tools. From the crate
+root:
+
+```
+cargo run --release
+```
+
+A snowflake appears in the menu bar with *Toggle snow*, *Settings…* and *Quit*.
+Settings are saved to `~/Library/Application Support/snow/config.toml`. No
+privacy permission is needed.
+
+The macOS front end is `src/mac.rs`; the simulation, the rasterizer
+(`src/raster.rs`) and the settings window are shared with Windows. Two things
+differ: snow lands on the bottom edge of the screen, behind the Dock, and the
+overlay draws one pixel per point, scaled up on Retina displays. The rest of
+this document describes the Windows version.
 
 ## Build (Windows)
 
