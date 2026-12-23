@@ -813,6 +813,40 @@ pub fn elf_sprite(step: usize) -> Vec<Bgra> {
     })
 }
 
+/// A snowman's arms: a branch on each side with three twigs for fingers. The
+/// ball they are stuck in is in the middle and a quarter as wide as the image.
+#[cfg(target_os = "macos")]
+pub fn snowman_arms_sprite(size: i32) -> Vec<Bgra> {
+    let (c, r) = (size as f32 / 2.0, size as f32 / 8.0);
+    // From, to and half the thickness at both ends, in ball radii, for the right.
+    const WOOD: [((f32, f32), (f32, f32), f32, f32); 6] = [
+        ((0.8, 0.0), (1.75, -0.42), 0.12, 0.09),
+        ((1.75, -0.42), (2.5, -1.0), 0.09, 0.07),
+        ((2.5, -1.0), (2.62, -1.72), 0.065, 0.035),
+        ((2.5, -1.0), (3.08, -1.5), 0.065, 0.035),
+        ((2.5, -1.0), (3.2, -0.98), 0.065, 0.035),
+        // A twig further down.
+        ((1.6, -0.36), (1.72, -0.86), 0.05, 0.03),
+    ];
+    paint(size, size, |x, y| {
+        let (u, v) = (((x - c) / r).abs(), (y - c) / r);
+        let mut best = (0.0, 0.0);
+        for ((x0, y0), (x1, y1), from, to) in WOOD {
+            let (dx, dy) = (x1 - x0, y1 - y0);
+            let t = (((u - x0) * dx + (v - y0) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+            let (px, py) = (u - x0 - dx * t, v - y0 - dy * t);
+            let half = from + (to - from) * t;
+            let cover = ((half - px.hypot(py)) * r + 0.5).clamp(0.0, 1.0);
+            if cover > best.0 {
+                best = (cover, py / half);
+            }
+        }
+        // Lit from above.
+        let light = 1.0 - 0.4 * best.1;
+        (best.0 > 0.0).then_some((Rgb(112.0 * light, 72.0 * light, 42.0 * light), best.0))
+    })
+}
+
 /// What makes the top ball of a snowman a head: eyes, a carrot, a smile and a
 /// scarf. The ball is in the middle and a third as wide as the image.
 #[cfg(target_os = "macos")]

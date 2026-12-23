@@ -63,7 +63,7 @@ these:
 - **Snowballs**: hold Option (⌥) and drag through settled snow to roll a ball,
   let go to throw it.
 - **Snowmen**: let a large snowball go gently and it stays where it lands. Two
-  more on top make a snowman, on the ground, the Dock or a window. It stands until
+  more on top make a snowman with arms of branches, on the ground, the Dock or a window. It stands until
   a snowball hits it, its window closes or the elf comes by.
 - **Snow from one window piles up on another**: snow slides off a window pushed
   towards another and gathers there. Switched off, each window has only its own.

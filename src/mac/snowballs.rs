@@ -102,7 +102,8 @@ struct Snowman {
     offset: f32,
     /// From the bottom up.
     balls: Vec<(Retained<CALayer>, f32)>,
-    face: Option<Retained<CALayer>>,
+    /// On the finished one, each with the ball it belongs to.
+    parts: Vec<(Retained<CALayer>, usize)>,
     /// Where it stood last.
     foot: Vec2,
 }
@@ -131,7 +132,8 @@ impl Snowman {
     }
 
     fn layers(&self) -> impl Iterator<Item = &Retained<CALayer>> {
-        self.balls.iter().map(|b| &b.0).chain(&self.face)
+        let parts = self.parts.iter().map(|p| &p.0);
+        self.balls.iter().map(|b| &b.0).chain(parts)
     }
 }
 
@@ -346,16 +348,19 @@ impl Snowballs {
         if let Some(snowman) = unfinished {
             snowman.balls.push((ball.layer, r));
             if snowman.balls.len() == 3 {
-                let picture = image(
-                    SPRITE * 2,
-                    SPRITE * 2,
-                    &raster::snowman_face_sprite(SPRITE * 2),
-                );
-                let face = image_layer(&picture);
-                let side = r as f64 * 6.0;
-                face.setBounds(NSRect::new(NSPoint::ZERO, NSSize::new(side, side)));
-                root.addSublayer(&face);
-                snowman.face = Some(face);
+                let side = SPRITE * 2;
+                // The picture, its ball, and how many times as wide it is.
+                let parts = [
+                    (raster::snowman_arms_sprite(side), 1, 4.0),
+                    (raster::snowman_face_sprite(side), 2, 3.0),
+                ];
+                for (pixels, ball, wider) in parts {
+                    let layer = image_layer(&image(side, side, &pixels));
+                    let side = snowman.balls[ball].1 as f64 * 2.0 * wider;
+                    layer.setBounds(NSRect::new(NSPoint::ZERO, NSSize::new(side, side)));
+                    root.addSublayer(&layer);
+                    snowman.parts.push((layer, ball));
+                }
             }
             return None;
         }
@@ -382,7 +387,7 @@ impl Snowballs {
             on,
             offset,
             balls: vec![(ball.layer, r)],
-            face: None,
+            parts: Vec::new(),
             foot: Vec2::new(p.x, y),
         });
         None
@@ -417,8 +422,8 @@ impl Snowballs {
                 .iter()
                 .any(|w| w.rect.contains(foot.x, foot.y - 1.0));
             let (centers, _) = snowman.heights();
-            let last = centers.last().copied();
-            for (layer, up) in snowman.layers().zip(centers.into_iter().chain(last)) {
+            let parts = snowman.parts.iter().map(|p| centers[p.1]);
+            for (layer, up) in snowman.layers().zip(centers.iter().copied().chain(parts)) {
                 layer.setHidden(hidden);
                 layer.setPosition(in_layer(Vec2::new(foot.x, foot.y - up), height));
             }
@@ -595,7 +600,7 @@ mod tests {
                 assert!(balls.flying.is_empty() && balls.snowmen.len() == 1);
                 assert_eq!(balls.snowmen[0].balls.len(), i + 1);
             }
-            assert!(balls.snowmen[0].on == on && balls.snowmen[0].face.is_some());
+            assert!(balls.snowmen[0].on == on && balls.snowmen[0].parts.len() == 2);
             assert!(!balls.active(), "a snowman at rest costs nothing");
             (root, balls, field)
         };
