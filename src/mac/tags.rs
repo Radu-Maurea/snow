@@ -39,8 +39,12 @@ use crate::raster;
 /// Just above the desktop icons, below every window.
 const LEVEL: isize = -20;
 
-/// Not more often than this.
-const MIN_GAP: Duration = Duration::from_secs(2);
+/// How often to look for changed tags while the Finder is in use.
+const LOOK: Duration = Duration::from_secs(2);
+
+/// After a click the Finder is asked at once, and again when it has surely
+/// finished moving things.
+const SETTLED: Duration = Duration::from_millis(900);
 
 /// How long the same lights stay off. Seldom enough to cost next to nothing.
 const BLINK: Duration = Duration::from_millis(800);
@@ -80,7 +84,7 @@ repeat with i from 1 to count of names
 end repeat
 out"#;
 
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Icon {
     x: f32,
     y: f32,
@@ -109,11 +113,15 @@ pub struct Desktop {
     phase: usize,
     last_blink: Option<Instant>,
     last_look: Option<Instant>,
-    /// The Finder's answer to the question in flight.
-    answer: Option<Receiver<Option<Vec<Icon>>>>,
-    asked: Option<Instant>,
+    /// What the Finder said last.
+    icons: Vec<Icon>,
+    /// Its answers to the question in flight.
+    answer: Option<Receiver<Vec<Icon>>>,
+    ask_again: Option<Instant>,
     /// Something may have moved since.
     stale: bool,
+    /// Something else than the places of the icons changed.
+    stale_drawing: bool,
     was_pressed: bool,
     folder_time: Option<SystemTime>,
     /// The Finder sorts the icons, so nobody knows where they are.
@@ -135,9 +143,11 @@ impl Desktop {
             phase: 0,
             last_blink: None,
             last_look: None,
+            icons: Vec::new(),
             answer: None,
-            asked: None,
+            ask_again: None,
             stale: true,
+            stale_drawing: true,
             was_pressed: false,
             folder_time: None,
             sorted: false,
@@ -145,9 +155,12 @@ impl Desktop {
     }
 
     /// Switch the bulbs for tags and the blinking of folders on or off.
-    pub fn switch(&mut self, tags: bool, blink: bool) {
+    pub fn switch(&mut self, tags: bool, blink: bool, height: f64) {
         if (tags, blink) != (self.tags, self.blink) {
             (self.tags, self.blink) = (tags, blink);
+            // At once, where the icons were last.
+            self.find_folders();
+            self.draw(height);
             self.look_again();
         }
     }
@@ -156,6 +169,15 @@ impl Desktop {
     pub fn look_again(&mut self) {
         self.stale = true;
         self.last_look = None;
+    }
+
+    /// Whether to call `poll` now rather than at the next regular time.
+    pub fn is_urgent(&self, pressed: bool) -> bool {
+        self.answer.is_some() || pressed != self.was_pressed
+    }
+
+    pub fn waits(&self) -> bool {
+        self.answer.is_some()
     }
 
     /// Look for changes. Icons move and tags change by clicks in the Finder.
@@ -167,37 +189,45 @@ impl Desktop {
             self.folder_time = time;
             self.look_again();
         }
-        let rested = self.last_look.is_none_or(|t| now - t >= MIN_GAP);
+        let rested = self.last_look.is_none_or(|t| now - t >= LOOK);
         if (clicked || rested) && (self.last_look.is_none() || finder_is_active()) {
-            self.stale |= clicked;
             self.last_look = Some(now);
-            self.stale |= self.find_folders();
+            self.stale |= self.find_folders() || clicked;
+            if clicked {
+                self.ask_again = Some(now + SETTLED);
+            }
+        }
+        if self.ask_again.is_some_and(|t| now >= t) {
+            self.ask_again = None;
+            self.stale = true;
         }
 
-        if let Some(answer) = &self.answer {
+        while let Some(answer) = &self.answer {
             match answer.try_recv() {
                 Ok(icons) => {
-                    self.answer = None;
-                    if let Some(icons) = icons {
-                        self.draw(&icons, height);
+                    if icons != self.icons || self.stale_drawing {
+                        self.icons = icons;
+                        self.draw(height);
                     }
                 }
-                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => self.answer = None,
             }
         }
-        let waited = self.asked.is_none_or(|t| now - t >= MIN_GAP);
-        if self.stale && waited {
+        if self.stale && self.answer.is_none() {
             self.stale = false;
-            let wanted = self.tags || self.blink && !self.folders.is_empty();
-            if wanted && !self.sorted {
-                self.asked = Some(now);
+            self.stale_drawing = true;
+            if self.wanted() {
                 self.answer = Some(ask_finder());
             } else {
-                self.draw(&[], height);
+                self.draw(height);
             }
         }
         self.twinkle(now);
+    }
+
+    fn wanted(&self) -> bool {
+        !self.sorted && (self.tags || self.blink && !self.folders.is_empty())
     }
 
     /// Bring the decorated folders up to date. Returns whether any changed.
@@ -214,9 +244,9 @@ impl Desktop {
                 continue;
             };
             let name = entry.file_name().to_string_lossy().into_owned();
-            let known = old
-                .iter()
-                .position(|f| f.name == name && f.mark == mark && f.dark.is_empty() != self.blink);
+            let known = old.iter().position(|f| {
+                f.name == name && f.mark == mark && !(self.blink && f.dark.is_empty())
+            });
             self.folders.push(match known {
                 Some(i) => old.swap_remove(i),
                 None => {
@@ -252,7 +282,9 @@ impl Desktop {
         });
     }
 
-    fn draw(&mut self, icons: &[Icon], height: f64) {
+    fn draw(&mut self, height: f64) {
+        self.stale_drawing = false;
+        let icons: &[Icon] = if self.wanted() { &self.icons } else { &[] };
         let Some(root) = self.window.contentView().and_then(|v| v.layer()) else {
             return;
         };
@@ -357,17 +389,26 @@ fn first_line(name: &str, size: f64, max: f32) -> (f32, bool) {
     }
 }
 
+/// When we looked for clouds, and what we found.
+static CLOUDS: Mutex<BTreeMap<PathBuf, (Instant, bool)>> = Mutex::new(BTreeMap::new());
+
+/// Whether some of `path` was only in iCloud when we last looked.
+fn known_cloud(path: &Path) -> Option<bool> {
+    let known = CLOUDS.lock().unwrap_or_else(PoisonError::into_inner);
+    known.get(path).map(|(_, cloud)| *cloud)
+}
+
 /// Whether some of `path` is only in iCloud, so the Finder shows a cloud.
 fn has_cloud(path: &Path) -> bool {
     /// Looking through a large folder takes a while, so not each time.
     const KEEP: Duration = Duration::from_secs(300);
-    static KNOWN: Mutex<BTreeMap<PathBuf, (Instant, bool)>> = Mutex::new(BTreeMap::new());
-    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((_, cloud)) = known.get(path).filter(|(t, _)| t.elapsed() < KEEP) {
+    let clouds = || CLOUDS.lock().unwrap_or_else(PoisonError::into_inner);
+    let fresh = |(time, _): &&(Instant, bool)| time.elapsed() < KEEP;
+    if let Some((_, cloud)) = clouds().get(path).filter(fresh) {
         return *cloud;
     }
     let cloud = is_partly_remote(path);
-    known.insert(path.to_path_buf(), (Instant::now(), cloud));
+    clouds().insert(path.to_path_buf(), (Instant::now(), cloud));
     cloud
 }
 
@@ -408,23 +449,28 @@ fn finder_is_active() -> bool {
 }
 
 /// Ask where the icons are, without waiting: the user may first have to allow it.
-fn ask_finder() -> Receiver<Option<Vec<Icon>>> {
+/// Clouds that take long to find out about come in a second answer.
+fn ask_finder() -> Receiver<Vec<Icon>> {
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let output = Command::new("/usr/bin/osascript")
             .args(["-e", SCRIPT])
             .output();
-        let icons = output
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| parse_icons(&String::from_utf8_lossy(&o.stdout)));
-        let icons = icons.map(|mut icons| {
-            for icon in &mut icons {
-                let path = desktop().join(&icon.name);
-                icon.cloud = folders::attribute(&path, TAGS).is_some() && has_cloud(&path);
-            }
-            icons
-        });
+        let Some(output) = output.ok().filter(|o| o.status.success()) else {
+            return;
+        };
+        let mut icons = parse_icons(&String::from_utf8_lossy(&output.stdout));
+        let tagged = |icon: &Icon| {
+            let path = desktop().join(&icon.name);
+            folders::attribute(&path, TAGS).is_some().then_some(path)
+        };
+        for icon in &mut icons {
+            icon.cloud = tagged(icon).is_some_and(|path| known_cloud(&path).unwrap_or(false));
+        }
+        let _ = tx.send(icons.clone());
+        for icon in &mut icons {
+            icon.cloud = tagged(icon).is_some_and(|path| has_cloud(&path));
+        }
         let _ = tx.send(icons);
     });
     rx

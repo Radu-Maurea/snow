@@ -801,7 +801,7 @@ impl App {
             Feature::TagBulbs.enabled(),
             Feature::BlinkingFolders.enabled(),
         );
-        self.desktop.switch(tags, blink);
+        self.desktop.switch(tags, blink, primary_height(self.mtm));
         for (item, amount) in self.amount_items.iter().zip(AMOUNTS) {
             item.setState(state(self.settings.intensity == amount.0));
         }
@@ -872,12 +872,10 @@ impl App {
                 }
             }
         }
-        if rescan {
-            self.desktop.poll(
-                now,
-                NSEvent::pressedMouseButtons() != 0,
-                primary_height(self.mtm),
-            );
+        let mouse_down = NSEvent::pressedMouseButtons() != 0;
+        if rescan || self.desktop.is_urgent(mouse_down) {
+            let height = primary_height(self.mtm);
+            self.desktop.poll(now, mouse_down, height);
         }
         if rescan {
             self.last_scan = Some(now);
@@ -969,7 +967,7 @@ impl App {
             DRAG_INTERVAL
         } else if still {
             let lights_down = self.lights.as_ref().is_some_and(Lights::lowered);
-            if self.snowing && (moved || pressed) {
+            if self.snowing && (moved || pressed) || self.desktop.waits() {
                 MOUSE_INTERVAL
             } else if now - self.last_moved < LINGER || lights_down {
                 RESCAN_INTERVAL

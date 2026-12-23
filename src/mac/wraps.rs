@@ -73,12 +73,23 @@ fn over(dst: &mut [Bgra], src: &[Bgra]) {
 
 /// A band along `path`: `color(across from -1 to 1, along in pixels)`.
 fn stroke(buf: &mut [Bgra], path: &[P], half: f32, color: impl Fn(f32, f32) -> Rgb) {
-    let mut near = vec![(f32::MAX, 0.0f32, 0.0f32); N];
+    // Only the part of the image around the path.
+    let r = half + 1.5;
+    let range = |of: fn(&P) -> f32| {
+        let low = path.iter().map(of).fold(f32::MAX, f32::min) - r;
+        let high = path.iter().map(of).fold(f32::MIN, f32::max) + r;
+        (
+            (low as i32).clamp(0, SIDE),
+            (high as i32 + 1).clamp(0, SIDE),
+        )
+    };
+    let ((left, right), (top, bottom)) = (range(|p| p.0), range(|p| p.1));
+    let width = right - left;
+    let mut near = vec![(f32::MAX, 0.0f32, 0.0f32); (width * (bottom - top)) as usize];
     let mut along = 0.0;
     for w in path.windows(2) {
         let (dx, dy) = (w[1].0 - w[0].0, w[1].1 - w[0].1);
         let len = dx.hypot(dy).max(0.001);
-        let r = half + 1.5;
         let (x0, x1) = (w[0].0.min(w[1].0) - r, w[0].0.max(w[1].0) + r);
         let (y0, y1) = (w[0].1.min(w[1].1) - r, w[0].1.max(w[1].1) + r);
         for y in (y0 as i32).max(0)..(y1 as i32 + 1).min(SIDE) {
@@ -86,7 +97,7 @@ fn stroke(buf: &mut [Bgra], path: &[P], half: f32, color: impl Fn(f32, f32) -> R
                 let (px, py) = (x as f32 + 0.5 - w[0].0, y as f32 + 0.5 - w[0].1);
                 let t = ((px * dx + py * dy) / (len * len)).clamp(0.0, 1.0);
                 let d = (px - dx * t).hypot(py - dy * t);
-                let n = &mut near[(y * SIDE + x) as usize];
+                let n = &mut near[((y - top) * width + x - left) as usize];
                 if d < n.0 {
                     *n = (d, d * (dx * py - dy * px).signum(), along + t * len);
                 }
@@ -97,7 +108,7 @@ fn stroke(buf: &mut [Bgra], path: &[P], half: f32, color: impl Fn(f32, f32) -> R
     for (i, &(d, side, s)) in near.iter().enumerate() {
         let a = (half + 0.5 - d).clamp(0.0, 1.0);
         if a > 0.0 {
-            let (x, y) = (i as i32 % SIDE, i as i32 / SIDE);
+            let (x, y) = (left + i as i32 % width, top + i as i32 / width);
             blend(
                 buf,
                 SIDE,
