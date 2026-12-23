@@ -8,17 +8,21 @@
 //! shortcut: only the primary display's desktop, as the Finder's windows do not
 //! tell how far they are scrolled; needs Accessibility access to go further.
 
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::CStr;
+use std::os::macos::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSFont, NSFontAttributeName, NSScreen, NSStringDrawing, NSWindow, NSWindowOcclusionState,
-    NSWorkspace,
+    NSFont, NSFontAttributeName, NSFontWeightSemibold, NSScreen, NSStringDrawing, NSWindow,
+    NSWindowOcclusionState, NSWorkspace,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
@@ -43,10 +47,22 @@ const BLINK: Duration = Duration::from_millis(800);
 
 /// A dot and how far apart overlapping ones are, in points.
 const DOT: f32 = 9.5;
-const DOT_STEP: f32 = 5.0;
+const DOT_STEP: f32 = 4.6;
+
+/// Between the dots and the name, and between the name and the cloud of what is
+/// not on this Mac.
+const GAP: f32 = 7.0;
+const CLOUD_GAP: f32 = 4.9;
+const CLOUD: f32 = 15.4;
+
+/// Longer lines under an icon are wrapped.
+const MAX_LINE: f32 = 115.0;
 
 /// The bulb's glass covers the dot; the rest is glow.
-const BULB: i32 = 34;
+const BULB: i32 = 40;
+
+/// Where the tags of a file are.
+const TAGS: &CStr = c"com.apple.metadata:_kMDItemUserTags";
 
 /// The Finder shows this many dots at most.
 const MAX_DOTS: usize = 3;
@@ -69,6 +85,8 @@ struct Icon {
     x: f32,
     y: f32,
     name: String,
+    /// Shown with a cloud after its name.
+    cloud: bool,
 }
 
 /// A decorated folder on the desktop.
@@ -266,9 +284,11 @@ impl Desktop {
 
 fn draw_tags(root: &CALayer, icon: &Icon, style: &prefs::DesktopIcons, height: f64) {
     let colors = tag_colors(&desktop().join(&icon.name));
-    let text = text_width(&icon.name, style.text as f64);
-    let first = first_dot(icon.x, text, colors.len());
-    let y = icon.y + style.icon / 2.0 + 4.0 + style.text * 0.65;
+    if colors.is_empty() {
+        return;
+    }
+    let first = first_dot(icon, style.text as f64, colors.len());
+    let y = icon.y + style.icon / 2.0 + 6.5 + style.text * 0.65;
     // The first one is in front.
     for (i, color) in colors.iter().enumerate().rev() {
         let side = BULB * 2;
@@ -293,19 +313,26 @@ impl Drop for Desktop {
     }
 }
 
-/// The middle of the first of `dots`, which are centered under the icon at `x`
-/// together with `text`.
-fn first_dot(x: f32, text: f32, dots: usize) -> f32 {
-    const GAP: f32 = 4.0;
-    let row = DOT + DOT_STEP * dots.saturating_sub(1) as f32;
-    x - (row + GAP + text) / 2.0 + DOT / 2.0
+/// The middle of the first of `dots`, which are centered under the icon together
+/// with the first line of its name and maybe the cloud.
+fn first_dot(icon: &Icon, size: f64, dots: usize) -> f32 {
+    let row = DOT + DOT_STEP * dots.saturating_sub(1) as f32 + GAP;
+    let (text, whole) = first_line(&icon.name, size, MAX_LINE - row);
+    let mut line = row + text;
+    if icon.cloud && whole {
+        line += CLOUD_GAP;
+        if line + CLOUD <= MAX_LINE {
+            line += CLOUD;
+        }
+    }
+    icon.x - line / 2.0 + DOT / 2.0
 }
 
-/// Width of the first line of a name, in the Finder's font.
-fn text_width(name: &str, size: f64) -> f32 {
-    /// Longer names are wrapped.
-    const MAX: f32 = 112.0;
-    let font = NSFont::systemFontOfSize(size);
+/// Width of the first line of a name, in the Finder's font, and whether that is
+/// all of it.
+fn first_line(name: &str, size: f64, max: f32) -> (f32, bool) {
+    // SAFETY: a constant exported by AppKit.
+    let font = NSFont::systemFontOfSize_weight(size, unsafe { NSFontWeightSemibold });
     // SAFETY: a constant exported by AppKit, with a value of its type.
     let style: Retained<NSDictionary<_, AnyObject>> =
         unsafe { NSDictionary::from_slices(&[NSFontAttributeName], &[font.as_ref()]) };
@@ -313,21 +340,60 @@ fn text_width(name: &str, size: f64) -> f32 {
         // SAFETY: as above.
         unsafe { NSString::from_str(s).sizeWithAttributes(Some(&style)) }.width as f32
     };
-    let whole = width(name);
-    if whole <= MAX {
-        return whole;
+    let whole = width(name.trim_end());
+    if whole <= max {
+        return (whole, true);
     }
     let mut line = String::new();
     for word in name.split_inclusive(' ') {
-        if width(line.trim_end()) + width(word.trim_end()) > MAX {
+        if width(line.trim_end()) + width(word.trim_end()) > max {
             break;
         }
         line.push_str(word);
     }
     match width(line.trim_end()) {
-        w if w > 0.0 => w,
-        _ => MAX,
+        w if w > 0.0 => (w, false),
+        _ => (max, false),
     }
+}
+
+/// Whether some of `path` is only in iCloud, so the Finder shows a cloud.
+fn has_cloud(path: &Path) -> bool {
+    /// Looking through a large folder takes a while, so not each time.
+    const KEEP: Duration = Duration::from_secs(300);
+    static KNOWN: Mutex<BTreeMap<PathBuf, (Instant, bool)>> = Mutex::new(BTreeMap::new());
+    let mut known = KNOWN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((_, cloud)) = known.get(path).filter(|(t, _)| t.elapsed() < KEEP) {
+        return *cloud;
+    }
+    let cloud = is_partly_remote(path);
+    known.insert(path.to_path_buf(), (Instant::now(), cloud));
+    cloud
+}
+
+fn is_partly_remote(path: &Path) -> bool {
+    /// `SF_DATALESS`: only the name is on this Mac. Opening it would download it.
+    const DATALESS: u32 = 0x4000_0000;
+    // shortcut: in huge folders only the first items count, nearest first; look
+    // further if a bulb misses its dot there.
+    const ITEMS: usize = 5000;
+    let mut queue = VecDeque::from([path.to_path_buf()]);
+    let mut seen = 0;
+    while let Some(path) = queue.pop_front() {
+        let Ok(meta) = path.symlink_metadata() else {
+            continue;
+        };
+        if meta.st_flags() & DATALESS != 0 {
+            return true;
+        }
+        if meta.is_dir() && seen < ITEMS {
+            for entry in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+                seen += 1;
+                queue.push_back(entry.path());
+            }
+        }
+    }
+    false
 }
 
 fn desktop() -> PathBuf {
@@ -352,6 +418,13 @@ fn ask_finder() -> Receiver<Option<Vec<Icon>>> {
             .ok()
             .filter(|o| o.status.success())
             .map(|o| parse_icons(&String::from_utf8_lossy(&o.stdout)));
+        let icons = icons.map(|mut icons| {
+            for icon in &mut icons {
+                let path = desktop().join(&icon.name);
+                icon.cloud = folders::attribute(&path, TAGS).is_some() && has_cloud(&path);
+            }
+            icons
+        });
         let _ = tx.send(icons);
     });
     rx
@@ -365,6 +438,7 @@ fn parse_icons(text: &str) -> Vec<Icon> {
                 x: parts.next()?.parse().ok()?,
                 y: parts.next()?.parse().ok()?,
                 name: parts.next()?.to_string(),
+                cloud: false,
             })
         })
         .collect()
@@ -372,8 +446,7 @@ fn parse_icons(text: &str) -> Vec<Icon> {
 
 /// The colors of the dots the Finder shows for `file`, as its numbers 1 to 7.
 pub fn tag_colors(file: &Path) -> Vec<u8> {
-    let name = c"com.apple.metadata:_kMDItemUserTags";
-    let Some(value) = folders::attribute(file, name) else {
+    let Some(value) = folders::attribute(file, TAGS) else {
         return Vec::new();
     };
     // SAFETY: no format is asked for.
@@ -467,13 +540,39 @@ mod tests {
         assert!(tag_colors(Path::new("/nowhere")).is_empty());
     }
 
+    /// Measured on a real desktop, with icons in the middle of 0.
     #[test]
-    fn dots_and_name_are_centered_together() {
-        let first = first_dot(100.0, 46.5, 1);
-        assert_eq!(first - DOT / 2.0, 70.0);
-        assert!(first_dot(100.0, 46.5, 2) < first);
-        assert!(text_width("a", 12.0) > 0.0);
-        assert!(text_width("a long name with many words in it", 12.0) <= 112.0);
-        assert_eq!(text_width(&"w".repeat(80), 12.0), 112.0);
+    fn bulbs_are_where_the_finder_draws_dots() {
+        let dot = |name: &str, dots, cloud| {
+            let name = name.to_string();
+            first_dot(
+                &Icon {
+                    x: 0.0,
+                    y: 0.0,
+                    name,
+                    cloud,
+                },
+                12.0,
+                dots,
+            )
+        };
+        for (name, dots, cloud, at) in [
+            ("PAI", 1, false, -13.25),
+            ("CV", 1, false, -12.25),
+            ("SI", 1, false, -9.25),
+            ("Java", 2, false, -19.25),
+            ("Projects", 2, true, -40.25),
+            ("CyberSecurity", 1, true, -48.25),
+            ("poze componente bega live ", 1, false, -17.25),
+        ] {
+            let found = dot(name, dots, cloud);
+            assert!((found - at).abs() < 0.8, "{name}: {found} instead of {at}");
+        }
+    }
+
+    #[test]
+    fn what_is_on_this_mac_has_no_cloud() {
+        assert!(!has_cloud(Path::new("/usr/share/man")));
+        assert!(!has_cloud(Path::new("/nowhere")));
     }
 }
