@@ -33,6 +33,16 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <key>NSHighResolutionCapable</key><true/>
     <key>NSDesktopFolderUsageDescription</key>
     <string>Snow hangs your new screenshots on its string of lights.</string>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>Snow asks the Finder where the icons on your desktop are, to turn their tags into bulbs.</string>
+    <key>NSServices</key>
+    <array><dict>
+        <key>NSMenuItem</key><dict><key>default</key><string>🎄 Christmas it!</string></dict>
+        <key>NSMessage</key><string>christmasIt</string>
+        <key>NSPortName</key><string>Snow</string>
+        <key>NSRequiredContext</key><dict/>
+        <key>NSSendFileTypes</key><array><string>public.folder</string></array>
+    </dict></array>
 </dict>
 </plist>
 PLIST

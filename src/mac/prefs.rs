@@ -1,10 +1,12 @@
 //! The macOS-only switches, kept in the user's preferences, and the system's
 //! own screenshot settings.
 
+use objc2::runtime::AnyObject;
 use objc2_core_foundation::{
     CFBoolean, CFPreferencesAppSynchronize, CFPreferencesCopyAppValue,
-    CFPreferencesGetAppBooleanValue, CFPreferencesSetAppValue, CFString,
+    CFPreferencesGetAppBooleanValue, CFPreferencesSetAppValue, CFRetained, CFString,
 };
+use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
 /// Preferences domain of this app, the same with and without an app bundle.
 const OWN: &str = "snow-overlay";
@@ -15,7 +17,7 @@ const THUMBNAIL: &str = "show-thumbnail";
 /// Set while the thumbnail is off because of us, so that only we undo it.
 const WE_HID_THUMBNAIL: &str = "hidSystemThumbnail";
 
-/// What can be switched on and off in the menu, all on at first.
+/// What can be switched on and off in the menu, all but one on at first.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Feature {
     Eco,
@@ -29,10 +31,14 @@ pub enum Feature {
     Lights,
     /// Screenshots go straight to the lights, without the system's thumbnail.
     DirectScreenshots,
+    /// Tinsel on the open Control Center.
+    ControlCenter,
+    /// Bulbs in place of the tags' dots on the desktop.
+    TagBulbs,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 10] = [
+    pub const ALL: [Feature; 12] = [
         Feature::Eco,
         Feature::FallingSnow,
         Feature::SnowOnWindows,
@@ -43,6 +49,8 @@ impl Feature {
         Feature::Sleigh,
         Feature::Lights,
         Feature::DirectScreenshots,
+        Feature::ControlCenter,
+        Feature::TagBulbs,
     ];
 
     pub fn title(self) -> &'static str {
@@ -57,6 +65,8 @@ impl Feature {
             Feature::Sleigh => "Santa's sleigh",
             Feature::Lights => "Screenshot lights",
             Feature::DirectScreenshots => "Screenshots go straight to the lights",
+            Feature::ControlCenter => "Tinsel on Control Center",
+            Feature::TagBulbs => "Bulbs for tags on the desktop (asks for access to Finder)",
         }
     }
 
@@ -72,11 +82,14 @@ impl Feature {
             Feature::Sleigh => "sleigh",
             Feature::Lights => "lights",
             Feature::DirectScreenshots => "directScreenshots",
+            Feature::ControlCenter => "controlCenter",
+            Feature::TagBulbs => "tagBulbs",
         }
     }
 
     pub fn enabled(self) -> bool {
-        read_bool(OWN, self.key()).unwrap_or(true)
+        // The bulbs need access to the Finder, so the user has to ask for them.
+        read_bool(OWN, self.key()).unwrap_or(self != Feature::TagBulbs)
     }
 
     pub fn set_enabled(self, on: bool) {
@@ -136,4 +149,34 @@ fn write_bool(app: &'static str, key: &'static str, value: Option<bool>) {
         )
     };
     CFPreferencesAppSynchronize(&app);
+}
+
+/// Sizes of the icons on the desktop and of their names, in points.
+pub struct DesktopIcons {
+    pub icon: f32,
+    pub text: f32,
+}
+
+pub fn desktop_icons() -> DesktopIcons {
+    let view = CFPreferencesCopyAppValue(
+        &CFString::from_static_str("DesktopViewSettings"),
+        &CFString::from_static_str("com.apple.finder"),
+    );
+    // A dictionary in both worlds.
+    let view = view.map(|v| {
+        // SAFETY: every CF property list value is an Objective-C object too.
+        unsafe { objc2::rc::Retained::retain(CFRetained::as_ptr(&v).as_ptr().cast::<AnyObject>()) }
+    });
+    let number = |key: &str| {
+        let view = view.clone()??.downcast::<NSDictionary>().ok()?;
+        let entry = |d: &NSDictionary, key: &str| d.objectForKey(&NSString::from_str(key));
+        let icons = entry(&view, "IconViewSettings")?
+            .downcast::<NSDictionary>()
+            .ok()?;
+        Some(entry(&icons, key)?.downcast::<NSNumber>().ok()?.as_f32())
+    };
+    DesktopIcons {
+        icon: number("iconSize").unwrap_or(64.0),
+        text: number("textSize").unwrap_or(12.0),
+    }
 }

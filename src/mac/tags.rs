@@ -1,0 +1,333 @@
+//! Christmas bulbs over the dots of the Finder's tags, on the desktop.
+//!
+//! The dots are drawn by the Finder and cannot be changed, so the bulbs are
+//! laid over them. Only the Finder knows where its icons are; asking it needs
+//! the user's permission, and is done only when something may have moved.
+//!
+//! shortcut: only the primary display's desktop, as the Finder's windows do not
+//! tell how far they are scrolled; needs Accessibility access to go further.
+
+use std::ffi::{c_char, c_int, c_void, CString};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::time::{Duration, Instant, SystemTime};
+
+use objc2::rc::Retained;
+use objc2::runtime::AnyObject;
+use objc2::MainThreadMarker;
+use objc2_app_kit::{
+    NSFont, NSFontAttributeName, NSScreen, NSStringDrawing, NSWindow, NSWorkspace,
+};
+use objc2_foundation::{
+    NSArray, NSData, NSDictionary, NSPoint, NSPropertyListMutabilityOptions,
+    NSPropertyListSerialization, NSRect, NSSize, NSString,
+};
+
+use super::sky::{image, image_layer, overlay_window};
+use super::{prefs, show, without_animation};
+use crate::raster;
+
+/// Just above the desktop icons, below every window.
+const LEVEL: isize = -20;
+
+/// Not more often than this.
+const MIN_GAP: Duration = Duration::from_secs(2);
+
+/// A dot and how far apart overlapping ones are, in points.
+const DOT: f32 = 9.5;
+const DOT_STEP: f32 = 5.0;
+
+/// The bulb's glass covers the dot; the rest is glow.
+const BULB: i32 = 34;
+
+/// The Finder shows this many dots at most.
+const MAX_DOTS: usize = 3;
+
+/// One line per icon: x, y and name.
+const SCRIPT: &str = r#"
+set out to ""
+tell application "Finder"
+    set names to name of every item of desktop
+    set places to desktop position of every item of desktop
+end tell
+repeat with i from 1 to count of names
+    set {x, y} to item i of places
+    set out to out & (x as integer) & tab & (y as integer) & tab & (item i of names) & linefeed
+end repeat
+out"#;
+
+#[derive(Debug, PartialEq)]
+struct Icon {
+    x: f32,
+    y: f32,
+    name: String,
+}
+
+pub struct TagBulbs {
+    window: Retained<NSWindow>,
+    /// The Finder's answer to the question in flight.
+    answer: Option<Receiver<Option<Vec<Icon>>>>,
+    asked: Option<Instant>,
+    /// Something may have moved since.
+    stale: bool,
+    was_pressed: bool,
+    folder_time: Option<SystemTime>,
+}
+
+impl TagBulbs {
+    pub fn new(mtm: MainThreadMarker) -> Self {
+        let window = overlay_window(mtm, LEVEL);
+        if let Some(screen) = NSScreen::screens(mtm).firstObject() {
+            window.setFrame_display(screen.frame(), false);
+        }
+        show(&window, true);
+        Self {
+            window,
+            answer: None,
+            asked: None,
+            stale: true,
+            was_pressed: false,
+            folder_time: None,
+        }
+    }
+
+    /// Look for changes. Icons move and tags change by clicks in the Finder.
+    pub fn poll(&mut self, now: Instant, pressed: bool, height: f64) {
+        if self.was_pressed && !pressed && finder_is_active() {
+            self.stale = true;
+        }
+        self.was_pressed = pressed;
+        let time = desktop().metadata().and_then(|m| m.modified()).ok();
+        if time != self.folder_time {
+            self.folder_time = time;
+            self.stale = true;
+        }
+
+        if let Some(answer) = &self.answer {
+            match answer.try_recv() {
+                Ok(icons) => {
+                    self.answer = None;
+                    if let Some(icons) = icons {
+                        self.draw(&icons, height);
+                    }
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.answer = None,
+            }
+        }
+        let waited = self.asked.is_none_or(|t| now - t >= MIN_GAP);
+        if self.stale && waited {
+            self.stale = false;
+            self.asked = Some(now);
+            self.answer = Some(ask_finder());
+        }
+    }
+
+    fn draw(&self, icons: &[Icon], height: f64) {
+        let Some(root) = self.window.contentView().and_then(|v| v.layer()) else {
+            return;
+        };
+        let style = prefs::desktop_icons();
+        without_animation(|| {
+            // SAFETY: the layers are ours and only get removed.
+            unsafe { root.setSublayers(None) };
+            for icon in icons {
+                let colors = tag_colors(&desktop().join(&icon.name));
+                let text = text_width(&icon.name, style.text as f64);
+                let first = first_dot(icon.x, text, colors.len());
+                let y = icon.y + style.icon / 2.0 + 4.0 + style.text * 0.65;
+                // The first one is in front.
+                for (i, color) in colors.iter().enumerate().rev() {
+                    let side = BULB * 2;
+                    let bulb = image_layer(&image(side, side, &raster::bulb_sprite(side, *color)));
+                    bulb.setBounds(NSRect::new(
+                        NSPoint::ZERO,
+                        NSSize::new(BULB as f64, BULB as f64),
+                    ));
+                    let x = first + i as f32 * DOT_STEP;
+                    bulb.setPosition(NSPoint::new(x as f64, height - y as f64));
+                    root.addSublayer(&bulb);
+                }
+            }
+        });
+    }
+}
+
+impl Drop for TagBulbs {
+    fn drop(&mut self) {
+        self.window.close();
+    }
+}
+
+/// The middle of the first of `dots`, which are centered under the icon at `x`
+/// together with `text`.
+fn first_dot(x: f32, text: f32, dots: usize) -> f32 {
+    const GAP: f32 = 4.0;
+    let row = DOT + DOT_STEP * dots.saturating_sub(1) as f32;
+    x - (row + GAP + text) / 2.0 + DOT / 2.0
+}
+
+/// Width of the first line of a name, in the Finder's font.
+fn text_width(name: &str, size: f64) -> f32 {
+    /// Longer names are wrapped.
+    const MAX: f32 = 112.0;
+    let font = NSFont::systemFontOfSize(size);
+    // SAFETY: a constant exported by AppKit, with a value of its type.
+    let style: Retained<NSDictionary<_, AnyObject>> =
+        unsafe { NSDictionary::from_slices(&[NSFontAttributeName], &[font.as_ref()]) };
+    let width = |s: &str| {
+        // SAFETY: as above.
+        unsafe { NSString::from_str(s).sizeWithAttributes(Some(&style)) }.width as f32
+    };
+    let whole = width(name);
+    if whole <= MAX {
+        return whole;
+    }
+    let mut line = String::new();
+    for word in name.split_inclusive(' ') {
+        if width(line.trim_end()) + width(word.trim_end()) > MAX {
+            break;
+        }
+        line.push_str(word);
+    }
+    match width(line.trim_end()) {
+        w if w > 0.0 => w,
+        _ => MAX,
+    }
+}
+
+fn desktop() -> PathBuf {
+    PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join("Desktop")
+}
+
+fn finder_is_active() -> bool {
+    NSWorkspace::sharedWorkspace()
+        .frontmostApplication()
+        .and_then(|app| app.bundleIdentifier())
+        .is_some_and(|id| id.to_string() == "com.apple.finder")
+}
+
+/// Ask where the icons are, without waiting: the user may first have to allow it.
+fn ask_finder() -> Receiver<Option<Vec<Icon>>> {
+    let (tx, rx) = channel();
+    std::thread::spawn(move || {
+        let output = Command::new("/usr/bin/osascript")
+            .args(["-e", SCRIPT])
+            .output();
+        let icons = output
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| parse_icons(&String::from_utf8_lossy(&o.stdout)));
+        let _ = tx.send(icons);
+    });
+    rx
+}
+
+fn parse_icons(text: &str) -> Vec<Icon> {
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            Some(Icon {
+                x: parts.next()?.parse().ok()?,
+                y: parts.next()?.parse().ok()?,
+                name: parts.next()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+// From libSystem, which every program links.
+extern "C" {
+    fn getxattr(
+        path: *const c_char,
+        name: *const c_char,
+        value: *mut c_void,
+        size: usize,
+        position: u32,
+        options: c_int,
+    ) -> isize;
+}
+
+/// The colors of the dots the Finder shows for `file`.
+fn tag_colors(file: &Path) -> Vec<(u8, u8, u8)> {
+    let Ok(path) = CString::new(file.as_os_str().as_bytes()) else {
+        return Vec::new();
+    };
+    let name = c"com.apple.metadata:_kMDItemUserTags";
+    let mut value = vec![0u8; 4096];
+    // SAFETY: valid strings, and a buffer of the size given.
+    let len = unsafe {
+        getxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    value.truncate(len.max(0) as usize);
+    // SAFETY: no format is asked for.
+    let tags = unsafe {
+        NSPropertyListSerialization::propertyListWithData_options_format_error(
+            &NSData::with_bytes(&value),
+            NSPropertyListMutabilityOptions(0),
+            std::ptr::null_mut(),
+        )
+    };
+    let Some(tags) = tags.ok().and_then(|t| t.downcast::<NSArray>().ok()) else {
+        return Vec::new();
+    };
+    // The last ones are shown, the newest in front.
+    let mut colors: Vec<_> = tags
+        .iter()
+        .filter_map(|t| t.downcast::<NSString>().ok())
+        .filter_map(|t| tag_color(&t.to_string()))
+        .collect();
+    colors.reverse();
+    colors.truncate(MAX_DOTS);
+    colors
+}
+
+/// A tag is its name, a line break and the number of its color.
+fn tag_color(tag: &str) -> Option<(u8, u8, u8)> {
+    Some(match tag.rsplit_once('\n')?.1 {
+        "1" => (170, 170, 178),
+        "2" => (70, 214, 110),
+        "3" => (190, 100, 240),
+        "4" => (84, 156, 255),
+        "5" => (255, 214, 60),
+        "6" => (255, 72, 66),
+        "7" => (255, 150, 40),
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_what_the_finder_and_the_tags_say() {
+        let icons = parse_icons("1700\t80\tMy\tfile.txt\n-5\t9\tb\n\nbad\tline\n");
+        assert_eq!(icons.len(), 2);
+        assert_eq!(icons[0].name, "My\tfile.txt");
+        assert_eq!((icons[1].x, icons[1].y), (-5.0, 9.0));
+        assert_eq!(tag_color("Red\n6"), Some((255, 72, 66)));
+        assert_eq!(tag_color("Plain\n0"), None);
+        assert_eq!(tag_color("Plain"), None);
+        assert!(tag_colors(Path::new("/nowhere")).is_empty());
+    }
+
+    #[test]
+    fn dots_and_name_are_centered_together() {
+        let first = first_dot(100.0, 46.5, 1);
+        assert_eq!(first - DOT / 2.0, 70.0);
+        assert!(first_dot(100.0, 46.5, 2) < first);
+        assert!(text_width("a", 12.0) > 0.0);
+        assert!(text_width("a long name with many words in it", 12.0) <= 112.0);
+        assert_eq!(text_width(&"w".repeat(80), 12.0), 112.0);
+    }
+}

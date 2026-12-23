@@ -718,6 +718,36 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Tinsel about `thick` pixels wide along each of `paths`.
+#[cfg(target_os = "macos")]
+pub fn tinsel_sprite(width: i32, height: i32, thick: f32, paths: &[Vec<(f32, f32)>]) -> Vec<Bgra> {
+    let mut buf = vec![Bgra { b: 0, g: 0, r: 0, a: 0 }; (width * height) as usize];
+    let mut rng = fastrand::Rng::with_seed(24);
+    let greens = [Rgb(24.0, 92.0, 50.0), Rgb(38.0, 128.0, 66.0), Rgb(72.0, 168.0, 88.0)];
+    let glints = [Rgb(255.0, 206.0, 84.0), Rgb(222.0, 58.0, 60.0), Rgb(240.0, 246.0, 250.0)];
+    for pair in paths.iter().flat_map(|p| p.windows(2)) {
+        let (from, to) = (pair[0], pair[1]);
+        let steps = (to.0 - from.0).hypot(to.1 - from.1).ceil().max(1.0) as i32;
+        for i in 0..steps {
+            let t = i as f32 / steps as f32;
+            let (x, y) = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+            // Needles in every direction.
+            for _ in 0..3 {
+                let palette = if rng.f32() < 0.16 { glints } else { greens };
+                let color = palette[rng.usize(..3)];
+                let (sin, cos) = (rng.f32() * std::f32::consts::TAU).sin_cos();
+                let length = thick * (0.3 + rng.f32() * 0.35);
+                for d in 0..=(length * 1.5) as i32 {
+                    let d = d as f32 / 1.5;
+                    let (px, py) = ((x + cos * d) as i32, (y + sin * d) as i32);
+                    blend(&mut buf, width, height, &[], px, py, color, 0.95 - 0.5 * d / length);
+                }
+            }
+        }
+    }
+    buf
+}
+
 /// Size of [`elf_sprite`].
 #[cfg(target_os = "macos")]
 pub const ELF_SIZE: (i32, i32) = (24, 26);

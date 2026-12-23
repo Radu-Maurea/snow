@@ -72,7 +72,7 @@ const BULB_STEP: i32 = 34;
 /// Length with nothing on it.
 const SHORT: i32 = 200;
 
-const BULB_COLORS: [(u8, u8, u8); 4] = [
+pub const BULB_COLORS: [(u8, u8, u8); 4] = [
     (255, 72, 66),
     (255, 196, 60),
     (70, 214, 110),

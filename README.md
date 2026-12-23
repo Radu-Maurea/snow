@@ -62,6 +62,19 @@ these:
   each on its own. Without falling snow the app costs next to nothing.
 - **Snowballs**: hold Option (⌥) and drag through settled snow to roll a ball,
   let go to throw it.
+- **Snowmen**: let a large snowball go gently and it stays where it lands. Two
+  more on top make a snowman, on the ground, the Dock or a window. It stands until
+  a snowball hits it, its window closes or the elf comes by.
+- **Snow on the Dock**, in the same way as on windows.
+- **Elf**: he waits in the bottom left corner. Click him to have the windows, the
+  Dock, the bottom of the screen or everything swept. No new snow settles there
+  for a minute.
+- **Tinsel on Control Center** while it is open.
+- **Bulbs for tags on the desktop** (off at first) covers the Finder's tag dots
+  with bulbs. macOS asks whether Snow may control the Finder, which is the only one
+  that knows where the icons are.
+- **🎄 Christmas it!** in the Finder's context menu of a folder, under *Services*,
+  puts lights on its icon. Choose it again to take them off.
 - **Santa's sleigh** crosses the sky every 50 seconds, or 2 minutes in Eco mode, behind
   the windows. It
   drops presents when a snowball hits it.
@@ -83,11 +96,11 @@ clipboard after a screenshot; macOS may ask about either.
 
 The macOS front end is `src/mac.rs`; the simulation, the rasterizer
 (`src/raster.rs`) and the settings window are shared with Windows. What
-differs: snow lands on the bottom edge of the screen, behind the Dock, and the
+differs: snow lands on the Dock and on the bottom edge of the screen, and the
 overlay draws one pixel per point, scaled up on Retina displays. Falling snow
 is not simulated flake by flake but a few ready-made pictures that get moved, a
-few times a second and only where no window covers the sky: the window server's
-work grows with both. The rest of this document describes the Windows version.
+few times a second and not at all while windows cover the sky: the window
+server's work grows with how often anything moves. The rest of this document describes the Windows version.
 
 ## Build (Windows)
 

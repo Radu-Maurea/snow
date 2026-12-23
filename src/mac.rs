@@ -28,13 +28,17 @@
 mod dock;
 mod eco;
 mod elf;
+mod folders;
+mod garland;
 mod lights;
 mod prefs;
 mod sky;
 mod sleigh;
 mod snowballs;
+mod tags;
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -44,12 +48,12 @@ use objc2::{define_class, msg_send, sel, AnyThread, ClassType, MainThreadMarker,
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSButton, NSControlStateValueOff,
     NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFont, NSImage, NSMainMenuWindowLevel,
-    NSMenu, NSMenuItem, NSScreen, NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSView,
-    NSWindow,
+    NSMenu, NSMenuItem, NSPasteboard, NSRunningApplication, NSScreen, NSSquareStatusItemLength,
+    NSStatusBar, NSStatusItem, NSView, NSWindow,
 };
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 use objc2_foundation::{
-    ns_string, NSArray, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString,
+    ns_string, NSArray, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString, NSURL,
 };
 use objc2_io_surface::{
     IOSurface, IOSurfaceLockOptions, IOSurfacePropertyKey, IOSurfacePropertyKeyBytesPerElement,
@@ -67,11 +71,13 @@ use crate::sim::{self, Renderable, SnowField, Window};
 use crate::SettingsWindow;
 use eco::{Power, Spells};
 use elf::Elf;
+use garland::{Panel, PanelGarland};
 use lights::Lights;
 use prefs::Feature;
 use sky::Sky;
 use sleigh::Santa;
 use snowballs::{Mouse, Snowballs};
+use tags::TagBulbs;
 
 /// Time between ticks while a window may be being dragged: 60 per second, so
 /// its snow keeps up.
@@ -109,6 +115,9 @@ const RESCAN_INTERVAL: Duration = Duration::from_millis(200);
 /// The same once the mouse has rested for [`LINGER`] and nothing moves.
 const QUIET_INTERVAL: Duration = Duration::from_millis(500);
 const LINGER: Duration = Duration::from_secs(5);
+
+/// Time between twinkles of the garland on a panel.
+const TWINKLE: Duration = Duration::from_millis(600);
 
 /// How often to look whether the user is back, in Eco mode.
 const AWAY_INTERVAL: Duration = Duration::from_secs(1);
@@ -512,6 +521,7 @@ struct App {
     /// Nobody can be looking, so nothing moves. Only in Eco mode.
     away: bool,
     last_moved: Instant,
+    last_twinkle: Instant,
     /// When a window last moved with a mouse button down.
     last_dragged: Option<Instant>,
     last_power_check: Option<Instant>,
@@ -519,6 +529,9 @@ struct App {
     options: Input,
     /// Present while switched on.
     lights: Option<Lights>,
+    tag_bulbs: Option<TagBulbs>,
+    /// Present while the Control Center is open.
+    garland: Option<PanelGarland>,
     /// Kept alive: dropping it removes the menu bar icon.
     _status_item: Retained<NSStatusItem>,
     /// Kept alive: menu items do not retain their target.
@@ -566,6 +579,25 @@ define_class!(
             }
         }
 
+        /// The Finder's context menu, for the folders on `pasteboard`. Named in
+        /// `Info.plist`.
+        #[unsafe(method(christmasIt:userData:error:))]
+        fn christmas_it(
+            &self,
+            pasteboard: &NSPasteboard,
+            _user_data: Option<&AnyObject>,
+            _error: *mut *mut NSString,
+        ) {
+            let classes = NSArray::from_slice(&[NSURL::class()]);
+            // SAFETY: NSURL can be read from a pasteboard.
+            let urls = unsafe { pasteboard.readObjectsForClasses_options(&classes, None) };
+            for url in urls.iter().flatten() {
+                if let Some(path) = url.downcast::<NSURL>().ok().and_then(|u| u.path()) {
+                    folders::toggle(Path::new(&path.to_string()));
+                }
+            }
+        }
+
         #[unsafe(method(openSettings:))]
         fn open_settings(&self, _sender: Option<&AnyObject>) {
             open_settings_window();
@@ -608,6 +640,9 @@ impl App {
     fn new(mtm: MainThreadMarker) -> Self {
         let (settings_tx, settings_rx) = channel();
         let target = MenuTarget::new(mtm);
+        // SAFETY: it implements the service named in `Info.plist`, and `App` keeps
+        // it alive.
+        unsafe { NSApplication::sharedApplication(mtm).setServicesProvider(Some(&target)) };
         let menu = NSMenu::new(mtm);
         let item = |menu: &NSMenu, title: &str, action, key: &str| {
             // SAFETY: `MenuTarget` implements every action used below.
@@ -690,6 +725,7 @@ impl App {
             power: Power::default(),
             away: false,
             last_moved: Instant::now(),
+            last_twinkle: Instant::now(),
             last_dragged: None,
             last_power_check: None,
             options: Input {
@@ -699,6 +735,8 @@ impl App {
                 snowfall: 1.0,
             },
             lights: None,
+            tag_bulbs: None,
+            garland: None,
             _status_item: status_item,
             _menu_target: target,
         }
@@ -741,6 +779,10 @@ impl App {
         let lights = Feature::Lights.enabled();
         if lights != self.lights.is_some() {
             self.lights = lights.then(|| Lights::new(self.mtm));
+        }
+        let tag_bulbs = Feature::TagBulbs.enabled();
+        if tag_bulbs != self.tag_bulbs.is_some() {
+            self.tag_bulbs = tag_bulbs.then(|| TagBulbs::new(self.mtm));
         }
         for (item, amount) in self.amount_items.iter().zip(AMOUNTS) {
             item.setState(state(self.settings.intensity == amount.0));
@@ -812,6 +854,13 @@ impl App {
                 }
             }
         }
+        if let (true, Some(bulbs)) = (rescan, &mut self.tag_bulbs) {
+            bulbs.poll(
+                now,
+                NSEvent::pressedMouseButtons() != 0,
+                primary_height(self.mtm),
+            );
+        }
         if rescan {
             self.last_scan = Some(now);
             // Also catches displays added, removed, moved or resized.
@@ -823,7 +872,8 @@ impl App {
         }
         let pressed = self.snowing && NSEvent::pressedMouseButtons() != 0;
         if self.snowing && (rescan || pressed) {
-            let windows = enumerate_windows();
+            let (windows, panel) = enumerate_windows();
+            self.decorate(panel);
             if pressed && windows != self.windows {
                 self.last_dragged = Some(now);
             }
@@ -918,6 +968,23 @@ impl App {
             snow_interval
         };
         self.set_interval(interval);
+    }
+
+    /// Hang tinsel on the system's open `panel`, if any.
+    fn decorate(&mut self, panel: Option<Panel>) {
+        let panel = panel.filter(|_| Feature::ControlCenter.enabled());
+        if panel != self.garland.as_ref().map(PanelGarland::panel) {
+            // Closes the old one first.
+            self.garland = None;
+            let height = primary_height(self.mtm);
+            self.garland = panel.map(|p| PanelGarland::new(self.mtm, p, height));
+        } else if let Some(garland) = &mut self.garland {
+            let now = Instant::now();
+            if now - self.last_twinkle >= TWINKLE {
+                self.last_twinkle = now;
+                garland.twinkle();
+            }
+        }
     }
 
     /// Send the elf on a display to work.
@@ -1135,23 +1202,54 @@ fn enumerate_monitors(mtm: MainThreadMarker) -> Vec<Monitor> {
         .collect()
 }
 
-/// Every normal application window on the current Space, frontmost first.
-fn enumerate_windows() -> Vec<Window> {
+/// Every normal application window on the current Space, frontmost first, and
+/// the Control Center if it is open.
+fn enumerate_windows() -> (Vec<Window>, Option<Panel>) {
     let options =
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(list) = CGWindowListCopyWindowInfo(options, 0) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     // SAFETY: documented to be an array of string-keyed dictionaries.
     let list = unsafe { list.cast_unchecked::<NSDictionary<NSString, AnyObject>>() };
     let list: &NSArray<NSDictionary<NSString, AnyObject>> = list.as_ref();
-    list.iter().filter_map(|info| parse_window(&info)).collect()
+    let mut windows = Vec::new();
+    let mut panel = None;
+    for info in list.iter() {
+        let Some((window, level, owner)) = parse_window(&info) else {
+            continue;
+        };
+        if level == 0 {
+            windows.push(window);
+        } else if panel.is_none()
+            && level > 0
+            && window.rect.height() >= MIN_PANEL_HEIGHT
+            && is_control_center(owner)
+        {
+            panel = Some(Panel {
+                rect: window.rect,
+                level,
+            });
+        }
+    }
+    (windows, panel)
 }
 
-/// A `CGWindowList` entry as a [`Window`], or `None` if snow should ignore it:
-/// not at the normal window level (menus, Dock, our overlays), invisible, or
-/// tiny.
-fn parse_window(info: &NSDictionary<NSString, AnyObject>) -> Option<Window> {
+/// The Control Center's other windows are its items in the menu bar.
+const MIN_PANEL_HEIGHT: i32 = 150;
+
+fn is_control_center(process: i32) -> bool {
+    let id = ns_string!("com.apple.controlcenter");
+    NSRunningApplication::runningApplicationsWithBundleIdentifier(id)
+        .iter()
+        // SAFETY: takes nothing and returns a `pid_t`.
+        .any(|app| process == unsafe { msg_send![&app, processIdentifier] })
+}
+
+/// A `CGWindowList` entry as a [`Window`], its level (0 for normal ones; menus,
+/// the Dock and our overlays are higher) and its process. `None` if it is
+/// invisible or tiny.
+fn parse_window(info: &NSDictionary<NSString, AnyObject>) -> Option<(Window, isize, i32)> {
     let number = |dict: &NSDictionary<NSString, AnyObject>, key: &NSString| {
         Some(
             dict.objectForKey(key)?
@@ -1160,9 +1258,7 @@ fn parse_window(info: &NSDictionary<NSString, AnyObject>) -> Option<Window> {
                 .as_f64(),
         )
     };
-    if number(info, ns_string!("kCGWindowLayer"))? != 0.0
-        || number(info, ns_string!("kCGWindowAlpha"))? <= 0.0
-    {
+    if number(info, ns_string!("kCGWindowAlpha"))? <= 0.0 {
         return None;
     }
     let bounds = info
@@ -1185,10 +1281,14 @@ fn parse_window(info: &NSDictionary<NSString, AnyObject>) -> Option<Window> {
         (x + w).round() as i32,
         (y + h).round() as i32,
     );
-    (rect.width() >= MIN_WINDOW_SIDE && rect.height() >= MIN_WINDOW_SIDE).then_some(Window {
+    let window = Window {
         id: number(info, ns_string!("kCGWindowNumber"))? as u64,
         rect,
-    })
+    };
+    let level = number(info, ns_string!("kCGWindowLayer"))? as isize;
+    let owner = number(info, ns_string!("kCGWindowOwnerPID"))? as i32;
+    (rect.width() >= MIN_WINDOW_SIDE && rect.height() >= MIN_WINDOW_SIDE)
+        .then_some((window, level, owner))
 }
 
 /// Whether two rectangles share any area.
