@@ -9,7 +9,11 @@ use objc2_core_foundation::{
 use objc2_foundation::{NSDictionary, NSNumber, NSString};
 
 /// Preferences domain of this app, the same with and without an app bundle.
-const OWN: &str = "snow-overlay";
+const OWN: &str = if cfg!(test) {
+    "snow-test"
+} else {
+    "snow-overlay"
+};
 
 const SCREENSHOTS: &str = "com.apple.screencapture";
 const THUMBNAIL: &str = "show-thumbnail";
@@ -226,18 +230,35 @@ pub fn screenshot_folder() -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
-/// Between two notes.
-const NOTES_END: &str = "\u{1e}";
-
 /// The notes as they were saved.
 pub fn notes() -> Vec<String> {
-    let text = text("noteTexts").unwrap_or_default();
-    let notes = text.split(NOTES_END).filter(|n| !n.is_empty());
-    notes.map(String::from).collect()
+    list("noteTexts")
 }
 
 pub fn set_notes(notes: &[String]) {
-    set_text("noteTexts", &notes.join(NOTES_END));
+    set_list("noteTexts", notes);
+}
+
+/// The decorated folders, as `folders` saved them.
+pub fn decorated() -> Vec<String> {
+    list("decoratedFolders")
+}
+
+pub fn set_decorated(folders: &[String]) {
+    set_list("decoratedFolders", folders);
+}
+
+/// Between two items of a list.
+const ITEM_END: &str = "\u{1e}";
+
+fn list(key: &'static str) -> Vec<String> {
+    let text = text(key).unwrap_or_default();
+    let items = text.split(ITEM_END).filter(|n| !n.is_empty());
+    items.map(String::from).collect()
+}
+
+fn set_list(key: &'static str, items: &[String]) {
+    set_text(key, &items.join(ITEM_END));
 }
 
 /// Whether Easter is on the date of the Orthodox church where the user lives.

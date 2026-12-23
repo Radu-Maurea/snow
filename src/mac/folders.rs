@@ -2,15 +2,17 @@
 //! season, or a ribbon around the icon of a folder, from the Finder's context menu. Asking again takes them off.
 //!
 //! The Finder offers them because `Info.plist` lists them as services. The icon is
-//! an ordinary custom folder icon, so it costs nothing and stays without the
-//! app.
+//! an ordinary custom folder icon, so it costs nothing. The app takes all of them
+//! off when it quits, and puts them back when it starts.
 
+use std::cell::RefCell;
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use objc2::rc::Retained;
 use objc2::AnyThread;
 use objc2_app_kit::{
     NSGraphicsContext, NSImage, NSTIFFCompression, NSWorkspace, NSWorkspaceIconCreationOptions,
@@ -20,8 +22,9 @@ use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
     CGImageAlphaInfo, CGImageByteOrderInfo, CGInterpolationQuality,
 };
-use objc2_foundation::{NSPoint, NSProcessInfo, NSRect, NSSize, NSString};
+use objc2_foundation::{NSPoint, NSProcessInfo, NSRect, NSSize, NSString, NSURL};
 
+use super::prefs;
 use super::season::{self, Season};
 use super::sky::image;
 use super::tags;
@@ -55,6 +58,65 @@ extern "C" {
     fn removexattr(path: *const c_char, name: *const c_char, options: c_int) -> c_int;
 }
 
+thread_local! {
+    /// Every decorated folder known, in a form that follows it when it moves.
+    static DECORATED: RefCell<Vec<(Design, Retained<NSURL>)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn current_path(folder: &NSURL) -> Option<PathBuf> {
+    Some(folder.filePathURL()?.path()?.to_string().into())
+}
+
+/// Note that `folder` is now wrapped in `design`, or in nothing.
+fn note(folder: &Path, design: Option<Design>) {
+    let Some(path) = folder.to_str() else {
+        return;
+    };
+    DECORATED.with_borrow_mut(|all| {
+        let known =
+            |(_, url): &(Design, Retained<NSURL>)| current_path(url).as_deref() == Some(folder);
+        if design.is_some() && all.iter().any(|d| known(d) && Some(d.0) == design) {
+            return;
+        }
+        all.retain(|d| !known(d));
+        let url = NSURL::fileURLWithPath(&NSString::from_str(path));
+        all.extend(design.zip(url.fileReferenceURL()));
+        save(all);
+    });
+}
+
+fn save(all: &[(Design, Retained<NSURL>)]) {
+    let line = |(design, url): &(Design, Retained<NSURL>)| {
+        Some(format!("{design:?} {}", current_path(url)?.to_str()?))
+    };
+    prefs::set_decorated(&all.iter().filter_map(line).collect::<Vec<_>>());
+}
+
+/// Give every decorated folder its own icon back until the app starts again.
+pub fn undress() {
+    let all = DECORATED.take();
+    save(&all);
+    for folder in all.iter().filter_map(|(_, url)| current_path(url)) {
+        if mark(&folder).is_some() {
+            undo(&folder);
+        }
+    }
+}
+
+/// Decorate the folders again that were when the app quit.
+pub fn dress() {
+    for line in prefs::decorated() {
+        let Some((design, folder)) = line.split_once(' ') else {
+            continue;
+        };
+        let folder = Path::new(folder);
+        // Still decorated if the app did not get to quit.
+        if folder.is_dir() && refresh(folder).is_none() {
+            decorate(folder, design_of(design));
+        }
+    }
+}
+
 /// Wrap `folder` in `design`, or unwrap it if it already is.
 pub fn toggle(folder: &Path, design: Design) {
     // Apps and the like are folders too, but changing them breaks them.
@@ -66,7 +128,10 @@ pub fn toggle(folder: &Path, design: Design) {
         return;
     }
     let done = match mark(folder).map(|m| design_of(&m)) {
-        Some(now) if now == design => undo(folder),
+        Some(now) if now == design => {
+            note(folder, None);
+            undo(folder)
+        }
         Some(_) => replace(folder, design),
         None => decorate(folder, design),
     };
@@ -80,6 +145,7 @@ pub fn toggle(folder: &Path, design: Design) {
 pub fn refresh(folder: &Path) -> Option<String> {
     let now = mark(folder)?;
     let design = design_of(&now);
+    note(folder, Some(design));
     if now != mark_for(folder, design) {
         replace(folder, design)?;
     }
@@ -136,6 +202,7 @@ fn decorate(folder: &Path, design: Design) -> Option<()> {
     if marked != 0 {
         return None;
     }
+    note(folder, Some(design));
     set_icon(folder, Some(&picture))
 }
 
@@ -374,6 +441,37 @@ mod tests {
         assert!(mark(&folder).is_none() && folder.join("Icon\r").exists());
         assert!(!kept_icon(&folder).unwrap().exists());
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn quitting_undresses_folders_until_the_next_start() {
+        let _lock = one_at_a_time();
+        let folder = |name| {
+            std::env::temp_dir()
+                .canonicalize()
+                .unwrap()
+                .join(format!("snow-{name}-{}", std::process::id()))
+        };
+        let (old, new, plain) = (folder("quit"), folder("moved"), folder("plain"));
+        for folder in [&old, &plain] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        toggle(&old, Design::Gift);
+        toggle(&plain, Design::Lights);
+        toggle(&plain, Design::Lights);
+        std::fs::rename(&old, &new).unwrap();
+
+        undress();
+        assert!(mark(&new).is_none() && !new.join("Icon\r").exists());
+        dress();
+        assert_eq!(design_of(&mark(&new).unwrap()), Design::Gift);
+        assert!(new.join("Icon\r").exists() && mark(&plain).is_none());
+
+        toggle(&new, Design::Gift);
+        assert!(mark(&new).is_none() && prefs::decorated().is_empty());
+        for folder in [&new, &plain] {
+            std::fs::remove_dir_all(folder).unwrap();
+        }
     }
 
     #[test]

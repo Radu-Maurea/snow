@@ -91,7 +91,8 @@ and notes, and decorations:
   that knows where the icons are.
 - **✨ Decorate it!** and **🎁 Gift wrap it!** in the Finder's context menu of a
   folder, under *Services*, wrap its icon in lights or in a ribbon, in the color of
-  its tag. Choose the same again to take it off.
+  its tag. Choose the same again to take it off. All folders look as before while
+  the app is not running.
 - **Blinking lights on folders on the desktop**: once a folder there is wrapped,
   macOS asks for the same access to the Finder. In Finder windows the lights stay on.
   This and the bulbs for tags work only while the desktop is not sorted (*View > Sort

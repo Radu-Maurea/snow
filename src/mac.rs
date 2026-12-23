@@ -53,14 +53,15 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSButton, NSControlStateValueOff,
-    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFont, NSImage, NSMainMenuWindowLevel,
-    NSMenu, NSMenuItem, NSPasteboard, NSRunningApplication, NSScreen, NSSquareStatusItemLength,
-    NSStatusBar, NSStatusItem, NSView, NSWindow,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationWillTerminateNotification, NSButton,
+    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFont, NSImage,
+    NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSPasteboard, NSRunningApplication, NSScreen,
+    NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSView, NSWindow,
 };
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 use objc2_foundation::{
-    ns_string, NSArray, NSDictionary, NSNumber, NSPoint, NSRect, NSSize, NSString, NSURL,
+    ns_string, NSArray, NSDictionary, NSNotification, NSNotificationCenter, NSNumber, NSPoint,
+    NSRect, NSSize, NSString, NSURL,
 };
 use objc2_io_surface::{
     IOSurface, IOSurfaceLockOptions, IOSurfacePropertyKey, IOSurfacePropertyKeyBytesPerElement,
@@ -713,6 +714,12 @@ define_class!(
             open_settings_window();
         }
 
+        /// The user logs out or shuts down: the event loop does not return.
+        #[unsafe(method(willTerminate:))]
+        fn will_terminate(&self, _notification: &NSNotification) {
+            clean_up();
+        }
+
         #[unsafe(method(quitSnow:))]
         fn quit_snow(&self, _sender: Option<&AnyObject>) {
             let _ = slint::quit_event_loop();
@@ -749,13 +756,20 @@ pub fn run() -> Result<(), slint::PlatformError> {
         NSApplication::sharedApplication(mtm)
             .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
         APP.with(|app| *app.borrow_mut() = Some(App::new(mtm)));
+        folders::dress();
         with_app(App::start);
     });
     slint::run_event_loop_until_quit()?;
     // Close the overlays while AppKit is still alive.
     APP.with(|app| app.borrow_mut().take());
-    prefs::hide_system_thumbnail(false);
+    clean_up();
     Ok(())
+}
+
+/// Leave the system as it was without the app.
+fn clean_up() {
+    prefs::hide_system_thumbnail(false);
+    folders::undress();
 }
 
 impl App {
@@ -765,6 +779,15 @@ impl App {
         // SAFETY: it implements the service named in `Info.plist`, and `App` keeps
         // it alive.
         unsafe { NSApplication::sharedApplication(mtm).setServicesProvider(Some(&target)) };
+        // SAFETY: `target` implements it, and is no longer called once it is gone.
+        unsafe {
+            NSNotificationCenter::defaultCenter().addObserver_selector_name_object(
+                &target,
+                sel!(willTerminate:),
+                Some(NSApplicationWillTerminateNotification),
+                None,
+            )
+        };
         let menu = NSMenu::new(mtm);
         let item = |menu: &NSMenu, title: &str, action, key: &str| {
             // SAFETY: `MenuTarget` implements every action used below.
