@@ -30,6 +30,7 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSArray, NSPoint, NSRect, NSSize, NSString, NSURL};
 use objc2_quartz_core::{kCAGravityResizeAspectFill, CALayer};
 
+use super::garland::charms;
 use super::prefs;
 use super::sky::{image, image_layer, overlay_window};
 use super::{show, to_cocoa, with_app, without_animation, OVERLAY_LEVEL};
@@ -281,8 +282,8 @@ impl Lights {
         });
     }
 
-    /// Make the layers for what is on the string now.
-    fn rebuild(&mut self) {
+    /// Make the layers for what is on the string now, in this season.
+    pub fn rebuild(&mut self) {
         let length = length(self.cards.len(), self.sign);
         let fresh = CALayer::new();
         let add = |layer: &CALayer, r: Rect| {
@@ -304,10 +305,7 @@ impl Lights {
             add(&image_layer(&image(w, h, &sign)), SIGN);
         }
 
-        let bulbs = BULB_COLORS.map(|rgb| {
-            let side = BULB_SIDE * 2;
-            image(side, side, &raster::bulb_sprite(side, rgb))
-        });
+        let bulbs = charms(BULB_SIDE * 2);
         self.bulbs.clear();
         let mut y = length - PEEK.1 / 2;
         while y > BULB_SIDE / 2 {

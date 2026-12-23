@@ -1,5 +1,7 @@
 //! Lights wound around a folder, or a ribbon with a bow and small lights.
 
+use super::art;
+use super::season::{Drift, Season};
 use crate::raster::{blend, Bgra, Rgb};
 
 pub const SIDE: i32 = 512;
@@ -276,6 +278,26 @@ fn ball(buf: &mut [Bgra], c: P, r: f32, col: Rgb, lit: bool, halo: f32) {
     }
 }
 
+/// A picture `side` pixels wide with its middle at `c`, darker unless `lit`.
+fn stamp(buf: &mut [Bgra], c: P, picture: &[Bgra], side: i32, lit: bool) {
+    let (left, top) = (c.0 as i32 - side / 2, c.1 as i32 - side / 2);
+    for (i, p) in picture.iter().enumerate() {
+        let (x, y) = (left + i as i32 % side, top + i as i32 / side);
+        // Its glow goes out, too.
+        if p.a == 0 || !lit && p.a < 110 {
+            continue;
+        }
+        let a = p.a as f32 / 255.0;
+        let rgb = Rgb(p.r as f32 / a, p.g as f32 / a, p.b as f32 / a);
+        let rgb = if lit {
+            rgb
+        } else {
+            mix(rgb, Rgb(24.0, 22.0, 30.0), 0.5)
+        };
+        blend(buf, SIDE, SIDE, &[], x, y, rgb, a);
+    }
+}
+
 const COLORS: [Rgb; 4] = [
     Rgb(255.0, 46.0, 52.0),
     Rgb(255.0, 190.0, 30.0),
@@ -283,9 +305,10 @@ const COLORS: [Rgb; 4] = [
     Rgb(48.0, 134.0, 255.0),
 ];
 
-/// `folder`, `SIDE` pixels wide and high, wrapped in `design`. Of the lights,
-/// those of the phase `off` are dark.
-pub fn wrap(design: Design, folder: &[Bgra], off: Option<usize>) -> Vec<Bgra> {
+/// `folder`, `SIDE` pixels wide and high, wrapped in `design` the way it is done in
+/// `season`. Of the lights, those of the phase `off` are dark.
+pub fn wrap(design: Design, season: Season, folder: &[Bgra], off: Option<usize>) -> Vec<Bgra> {
+    let ([strand, twist], [band, hem]) = art::wrapping(season);
     let mut back = vec![CLEAR; N];
     let mut front = vec![CLEAR; N];
     let down = std::f32::consts::FRAC_PI_2;
@@ -295,15 +318,21 @@ pub fn wrap(design: Design, folder: &[Bgra], off: Option<usize>) -> Vec<Bgra> {
     let mut i = 0;
     match design {
         Design::Lights => {
+            const CHARM: i32 = 104;
+            let charms: Vec<_> = match season {
+                Season::Winter => vec![],
+                _ => (0..4)
+                    .map(|i| match season {
+                        // Leaves between the pumpkins.
+                        Season::Autumn if i % 2 == 1 => art::drifter(Drift::Leaves, 84, i * 3),
+                        _ => art::charm(season, CHARM, i),
+                    })
+                    .collect(),
+            };
             paths = coil(176.0, 85.0, 5.0, 27.0, 3, 5.0);
             for (p, f) in &paths {
                 let buf = if *f { &mut front } else { &mut back };
-                stroke(
-                    buf,
-                    p,
-                    4.0,
-                    twisted(Rgb(26.0, 96.0, 52.0), Rgb(14.0, 62.0, 34.0)),
-                );
+                stroke(buf, p, 4.0, twisted(strand, twist));
                 // None at the back: they would stick out above the folder.
                 let len: f32 = p
                     .windows(2)
@@ -312,7 +341,13 @@ pub fn wrap(design: Design, folder: &[Bgra], off: Option<usize>) -> Vec<Bgra> {
                 for (c, _) in dots(p, len / 7.0).into_iter().filter(|_| *f) {
                     let tilt = if i % 2 == 0 { 0.22 } else { -0.22 };
                     let dir = down + tilt;
-                    drop_bulb(buf, c, dir, 22.0, COLORS[i % 4], lit(i));
+                    match charms.get(i % 4) {
+                        Some(charm) => {
+                            let side = (charm.len() as f32).sqrt() as i32;
+                            stamp(buf, (c.0, c.1 + 16.0), charm, side, lit(i));
+                        }
+                        None => drop_bulb(buf, c, dir, 22.0, COLORS[i % 4], lit(i)),
+                    }
                     i += 1;
                 }
             }
@@ -328,10 +363,10 @@ pub fn wrap(design: Design, folder: &[Bgra], off: Option<usize>) -> Vec<Bgra> {
             shadow_half = 21.0;
             let ribbon = |u: f32, _: f32| {
                 if u.abs() > 0.74 && u.abs() < 0.9 {
-                    Rgb(250.0, 208.0, 92.0)
+                    hem
                 } else {
                     let l = 1.08 - 0.3 * u.abs();
-                    Rgb(206.0 * l, 26.0 * l, 44.0 * l)
+                    mix(Rgb(0.0, 0.0, 0.0), band, l)
                 }
             };
             for (p, _) in &paths {
@@ -380,7 +415,7 @@ pub fn wrap(design: Design, folder: &[Bgra], off: Option<usize>) -> Vec<Bgra> {
                     .collect();
                 stroke(&mut front, &lp, 15.0, ribbon);
             }
-            ball(&mut front, (x, y), 17.0, Rgb(196.0, 22.0, 40.0), true, 1.0);
+            ball(&mut front, (x, y), 17.0, band, true, 1.0);
         }
     }
     // The string's shadow, on the folder only.

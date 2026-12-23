@@ -6,13 +6,15 @@
 //! snowfall is a few ready-made sheets of flakes that only get moved, at a
 //! modest frame rate, and not at all while windows cover the sky.
 
+use std::time::Duration;
+
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
     NSBackingStoreType, NSColor, NSPanel, NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask,
 };
-use objc2_core_foundation::{CFData, CFRetained};
+use objc2_core_foundation::{CFData, CFRetained, CGAffineTransform};
 use objc2_core_graphics::{
     CGBitmapInfo, CGColorRenderingIntent, CGColorSpace, CGDataProvider, CGImage, CGImageAlphaInfo,
     CGImageByteOrderInfo,
@@ -20,25 +22,28 @@ use objc2_core_graphics::{
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::CALayer;
 
+use super::art;
+use super::drift::{self, Drifters};
 use super::prefs::Feature;
+use super::season::{self, Drift, Season};
 use super::sleigh::{decode_png, Santa, Sleigh};
+use super::{change_pixels, shared_layer, shared_picture};
 use crate::geom::{Rect, Vec2};
-use crate::raster::{self, Bgra};
+use crate::raster::{self, Bgra, Ground};
 use crate::sim;
 
 /// Behind every app window, in front of the desktop icons and widgets.
-const SKY_LEVEL: isize = -1;
+pub const SKY_LEVEL: isize = -1;
 
 /// Layers of flakes for `density` flakes, from small and slow to large and
 /// fast. Each is one more full-screen picture for the graphics chip to blend,
-/// so light snowfall, the choice for slow machines, gets by with two.
+/// so light snowfall, the choice for slow machines, gets by with two, and heavier
+/// snowfall has more flakes in each instead of more layers.
 fn sheet_count(density: usize) -> usize {
     match density {
         0 => 0,
         1..=150 => 2,
-        151..=300 => 3,
-        301..=600 => 4,
-        _ => 5,
+        _ => 3,
     }
 }
 
@@ -78,6 +83,49 @@ pub fn overlay_window(mtm: MainThreadMarker, level: isize) -> Retained<NSWindow>
     Retained::into_super(window)
 }
 
+/// What the sheets and drifters were made for.
+#[derive(Clone, Default, PartialEq)]
+struct MadeFor {
+    size: NSSize,
+    density: usize,
+    fall_speed: f32,
+    /// Pixels per point of real crystals; 0 for plain round flakes.
+    fine: i32,
+    drifts: Vec<Drift>,
+    /// More kinds of what drifts.
+    rich: bool,
+    rains: bool,
+}
+
+/// A layer turned by `angle` radians.
+pub fn turned(angle: f64) -> CGAffineTransform {
+    let (sin, cos) = angle.sin_cos();
+    CGAffineTransform {
+        a: cos,
+        b: sin,
+        c: -sin,
+        d: cos,
+        tx: 0.0,
+        ty: 0.0,
+    }
+}
+
+/// A bit of what settles, on its way down.
+pub fn loose_bit() -> CFRetained<CGImage> {
+    let side = FLAKE_SIZE * 2;
+    let pixels = match season::ground() {
+        Some(Ground::Petals | Ground::Eggs) => art::drifter(Drift::Petals, side, 0),
+        Some(Ground::Leaves) => art::drifter(Drift::Leaves, side, 1),
+        Some(Ground::Sand) => art::grain(side),
+        Some(Ground::Snow) | None => {
+            let side = FLAKE_SIZE;
+            return image(side, side, &raster::flake_sheet(side, side, 1, 2.0));
+        }
+    };
+    let side = (pixels.len() as f64).sqrt() as i32;
+    image(side, side, &pixels)
+}
+
 /// One sheet of flakes: a small image tiled over the sky, all falling together.
 struct Sheet {
     /// Shows `layer` down to where its first flakes have fallen.
@@ -87,6 +135,8 @@ struct Sheet {
     speed: f64,
     /// Offsets this sheet's sway and start from the others'.
     phase: f64,
+    /// How much the wind moves it.
+    wind: f64,
 }
 
 /// The window behind all others that snow falls through.
@@ -95,12 +145,15 @@ pub struct Sky {
     /// Holds everything below; shrunk to the part of the sky that shows.
     view: Retained<CALayer>,
     sheets: Vec<Sheet>,
+    drifters: Drifters,
+    /// Points per second a gust of wind pushes everything to the right, and how
+    /// far gusts have pushed the sheets.
+    gust: f32,
+    blown: f64,
     /// One layer per loose flake, reused.
     loose: Vec<Retained<CALayer>>,
     flake: CFRetained<CGImage>,
-    /// Size, density, speed and pixels per point `sheets` were made for; 0 pixels
-    /// mean plain round flakes.
-    made_for: (NSSize, usize, f32, i32),
+    made_for: MadeFor,
     sleigh: Sleigh,
     /// How visible the snowfall is, 0 to 1.
     snowfall: f32,
@@ -122,14 +175,13 @@ impl Sky {
             window,
             view,
             sheets: Vec::new(),
+            drifters: Drifters::default(),
+            gust: 0.0,
+            blown: 0.0,
             loose: Vec::new(),
-            flake: image(
-                FLAKE_SIZE,
-                FLAKE_SIZE,
-                &raster::flake_sheet(FLAKE_SIZE, FLAKE_SIZE, 1, 2.0),
-            ),
-            made_for: (NSSize::ZERO, 0, 0.0, 0),
-            sleigh: Sleigh::new(),
+            flake: loose_bit(),
+            made_for: Default::default(),
+            sleigh: Sleigh::new(season::flyer()),
             snowfall: 0.0,
             begun: 0.0,
             time: 0.0,
@@ -145,20 +197,38 @@ impl Sky {
         } else {
             0
         };
+        if self.sleigh.who() != season::flyer() {
+            self.sleigh.clear();
+            self.sleigh = Sleigh::new(season::flyer());
+        }
+        let winter = season::current() == Season::Winter;
         // Round flakes are too soft to gain from more pixels.
-        let fine = match Feature::TrueWinter.enabled() {
+        let fine = match winter && Feature::TrueWinter.enabled() {
             true => self.window.backingScaleFactor() as i32,
             false => 0,
         };
-        let sheets = match sheet_count(density) {
-            // These sheets take four times the memory on Retina displays.
-            n if fine > 0 => n.min(3),
-            n => n,
+        let made_for = MadeFor {
+            size: frame.size,
+            density,
+            fall_speed: cfg.fall_speed,
+            fine,
+            drifts: season::drifts(),
+            rich: Feature::TrueWinter.enabled(),
+            rains: season::rains(),
         };
-        if self.made_for == (frame.size, density, cfg.fall_speed, fine) {
+        if self.made_for == made_for {
             return;
         }
-        self.made_for = (frame.size, density, cfg.fall_speed, fine);
+        let room = (frame.size.width as f32, frame.size.height as f32);
+        self.drifters
+            .place(&self.view, &made_for.drifts, made_for.rich, density, room);
+        let rains = made_for.rains && density > 0;
+        self.made_for = made_for;
+        let sheets = match winter {
+            true => sheet_count(density),
+            false if rains => 2,
+            false => 0,
+        };
         let shapes = (fine > 0).then(crystals).flatten();
         for old in self.sheets.drain(..) {
             old.clip.removeFromSuperlayer();
@@ -172,28 +242,27 @@ impl Sky {
             // Radius 1.2 to 3.2; larger flakes are nearer and fall faster.
             let radius = 1.2 + 2.0 * i as f64 / (sheets - 1) as f64;
             let radius = radius as f32;
-            let picture = match &shapes {
+            let scale = if shapes.is_some() { fine } else { 1 };
+            let (tile_wide, tile_high) = (TILE.0 * scale, TILE.1 * scale);
+            let pixels = match &shapes {
+                _ if rains => art::rain(tile_wide, tile_high, count, 16.0 + 8.0 * i as f32),
                 Some(shapes) => {
-                    let (w, h) = (TILE.0 * fine, TILE.1 * fine);
                     // Larger than round flakes, to be recognized, so fewer.
                     let size = radius * 3.0 * fine as f32;
-                    image(
-                        w,
-                        h,
-                        &raster::crystal_sheet(w, h, count.div_ceil(2), size, shapes),
-                    )
+                    let count = count.div_ceil(2);
+                    raster::crystal_sheet(tile_wide, tile_high, count, size, shapes)
                 }
-                None => image(
-                    TILE.0,
-                    TILE.1,
-                    &raster::flake_sheet(TILE.0, TILE.1, count, radius),
-                ),
+                None => raster::flake_sheet(tile_wide, tile_high, count, radius),
             };
+            let Some(picture) = shared_picture(tile_wide, tile_high) else {
+                continue;
+            };
+            change_pixels(&picture, |buf| buf.copy_from_slice(&pixels));
             let layer = CALayer::new();
             // One tile more than fits each way, to scroll by up to a tile.
             for col in 0..=(w / tile_w).ceil() as i32 {
                 for row in 0..=(h / tile_h).ceil() as i32 {
-                    let tile = image_layer(&picture);
+                    let tile = shared_layer(&picture);
                     tile.setFrame(NSRect::new(
                         NSPoint::new(col as f64 * tile_w, row as f64 * tile_h),
                         NSSize::new(tile_w, tile_h),
@@ -208,8 +277,12 @@ impl Sky {
             self.sheets.push(Sheet {
                 clip,
                 layer,
-                speed: cfg.fall_speed as f64 * (0.75 + radius as f64 / 4.0),
+                speed: match rains {
+                    true => 560.0 + 180.0 * i as f64,
+                    false => cfg.fall_speed as f64 * (0.75 + radius as f64 / 4.0),
+                },
                 phase: i as f64 * 2.4,
+                wind: if rains { 0.0 } else { 1.0 },
             });
         }
     }
@@ -217,7 +290,7 @@ impl Sky {
     /// Let snow show only inside `area`, in top-left points: the rest is behind
     /// windows, and what does not change costs the window server nothing.
     pub fn show_only(&self, area: Rect) {
-        let height = self.made_for.0.height;
+        let height = self.made_for.size.height;
         let frame = NSRect::new(
             NSPoint::new(area.left as f64, height - area.bottom as f64),
             NSSize::new(area.width() as f64, area.height() as f64),
@@ -231,9 +304,27 @@ impl Sky {
 
     /// Whether nothing in the sky moves.
     pub fn still(&self) -> bool {
-        (self.sheets.is_empty() || self.snowfall == 0.0)
+        (self.sheets.is_empty() && self.drifters.is_empty() || self.snowfall == 0.0)
             && self.loose.is_empty()
             && !self.sleigh.flying()
+    }
+
+    /// Time between frames that is enough for what falls now.
+    pub fn frame(&self) -> Duration {
+        let drifts = self.made_for.drifts.iter().map(|&d| drift::frame(d));
+        match self.sheets.is_empty() {
+            true => drifts.min().unwrap_or_default(),
+            false => Duration::ZERO,
+        }
+    }
+
+    /// Start a gust, unless one is still blowing the same way.
+    pub fn blow(&mut self, direction: f32) -> bool {
+        let starts = self.gust * direction < 300.0;
+        if starts {
+            self.gust = 1000.0 * direction;
+        }
+        starts
     }
 
     pub fn sleigh_flies(&self) -> bool {
@@ -243,7 +334,7 @@ impl Sky {
     /// Whether a snowball at `p` hits the sleigh; see [`Sleigh::hit`].
     pub fn hit_sleigh(&mut self, p: Vec2) -> bool {
         self.sleigh
-            .hit(p, &self.view, self.made_for.0.height as f32)
+            .hit(p, &self.view, self.made_for.size.height as f32)
     }
 
     /// Make the falling snow visible from 0 to 1. After none, it starts to fall
@@ -258,8 +349,10 @@ impl Sky {
     /// Move the sky on by `dt` seconds, and show `loose` flakes.
     pub fn advance(&mut self, dt: f32, wind: f32, santa: Santa, loose: impl Iterator<Item = Vec2>) {
         self.time += dt as f64;
+        self.blown += (self.gust * dt) as f64;
+        self.gust *= (-1.3 * dt).exp();
         let snowfall = self.snowfall;
-        let NSSize { width, height } = self.made_for.0;
+        let NSSize { width, height } = self.made_for.size;
         let (tile_w, tile_h) = (TILE.0 as f64, TILE.1 as f64);
         for sheet in &self.sheets {
             // Unchanged values cost nothing.
@@ -274,13 +367,22 @@ impl Sky {
             sheet.clip.setBounds(shown);
             sheet.clip.setFrame(shown);
             let fallen = self.time * sheet.speed + sheet.phase * 97.0;
-            let sway = (self.time * 0.8 + sheet.phase).sin() * wind as f64 + sheet.phase * 131.0;
+            let sway = (self.time * 0.8 + sheet.phase).sin() * wind as f64 * sheet.wind
+                + sheet.phase * 131.0
+                + self.blown;
             sheet.layer.setPosition(NSPoint::new(
                 sway.rem_euclid(tile_w) - tile_w,
                 -fallen.rem_euclid(tile_h),
             ));
         }
 
+        self.drifters.advance(
+            self.time as f32,
+            dt,
+            self.gust,
+            snowfall,
+            (width as f32, height as f32),
+        );
         self.sleigh
             .advance(&self.view, (width as f32, height as f32), santa, dt);
         let mut used = 0;
@@ -289,6 +391,8 @@ impl Sky {
                 let layer = image_layer(&self.flake);
                 let side = FLAKE_SIZE as f64;
                 layer.setBounds(NSRect::new(NSPoint::ZERO, NSSize::new(side, side)));
+                // Each lies differently.
+                layer.setAffineTransform(turned(fastrand::f64() * std::f64::consts::TAU));
                 self.view.addSublayer(&layer);
                 self.loose.push(layer);
             }

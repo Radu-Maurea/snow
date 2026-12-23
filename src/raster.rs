@@ -36,6 +36,163 @@ pub struct Painter {
     /// The windows in front of the item being drawn that overlap it. Reused
     /// between items to avoid allocating per flake.
     clip: Vec<Rect>,
+    /// What the piles are made of; plain snow has none.
+    texture: Option<Texture>,
+}
+
+/// What settles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub enum Ground {
+    Snow,
+    /// Of cherry trees.
+    Petals,
+    /// Painted eggs among petals.
+    Eggs,
+    Sand,
+    Leaves,
+}
+
+impl Ground {
+    /// The bright and the shaded color of a ball of it.
+    #[cfg(target_os = "macos")]
+    fn tones(self) -> (Rgb, Rgb) {
+        match self {
+            Ground::Snow => (SNOW_WHITE, Rgb(150.0, 175.0, 215.0)),
+            Ground::Petals | Ground::Eggs => (Rgb(255.0, 216.0, 228.0), Rgb(222.0, 120.0, 160.0)),
+            Ground::Sand => (Rgb(242.0, 214.0, 160.0), Rgb(184.0, 142.0, 86.0)),
+            Ground::Leaves => (Rgb(226.0, 134.0, 48.0), Rgb(126.0, 62.0, 32.0)),
+        }
+    }
+}
+
+/// A picture of what settles, repeated from left to right and drawn only once,
+/// so that a pile of leaves costs no more than one of snow.
+struct Texture {
+    /// Row by row from the bottom up.
+    colors: Vec<Rgb>,
+    /// How high something in it stands out of a low pile, for each column.
+    crest: Vec<f32>,
+    /// The columns with the middle of an egg.
+    eggs: Vec<f32>,
+}
+
+const TEXTURE: (usize, usize) = (256, 48);
+/// Half the width of an egg, and a column of the texture far from any.
+const EGG_HALF: f32 = 7.0;
+const EGGLESS: f32 = 64.0;
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+impl Texture {
+    fn new(ground: Ground) -> Option<Self> {
+        let (w, h) = TEXTURE;
+        let mut rng = fastrand::Rng::with_seed(7);
+        let mut texture = Self {
+            colors: vec![Rgb(0.0, 0.0, 0.0); w * h],
+            crest: vec![0.0; w],
+            eggs: Vec::new(),
+        };
+        let pinks = [
+            Rgb(255.0, 190.0, 212.0),
+            Rgb(255.0, 216.0, 228.0),
+            Rgb(248.0, 160.0, 192.0),
+            Rgb(255.0, 234.0, 240.0),
+        ];
+        let rust = [
+            Rgb(178.0, 72.0, 28.0),
+            Rgb(222.0, 120.0, 36.0),
+            Rgb(232.0, 172.0, 50.0),
+            Rgb(160.0, 44.0, 34.0),
+            Rgb(134.0, 84.0, 46.0),
+        ];
+        match ground {
+            Ground::Snow => return None,
+            Ground::Sand => {
+                for color in &mut texture.colors {
+                    let grain = rng.f32();
+                    *color = Rgb(238.0, 208.0, 152.0).lerp(Rgb(206.0, 168.0, 110.0), grain * grain);
+                }
+            }
+            Ground::Petals | Ground::Eggs => {
+                texture.colors.fill(pinks[2]);
+                texture.scatter(&mut rng, &pinks, 1500, (4.2, 2.6))
+            }
+            Ground::Leaves => {
+                texture.colors.fill(rust[4]);
+                texture.scatter(&mut rng, &rust, 700, (7.0, 3.4))
+            }
+        }
+        if ground == Ground::Eggs {
+            let paints = [
+                Rgb(226.0, 62.0, 74.0),
+                Rgb(250.0, 200.0, 64.0),
+                Rgb(76.0, 172.0, 106.0),
+                Rgb(84.0, 140.0, 232.0),
+            ];
+            for (i, color) in paints.into_iter().enumerate() {
+                // Not evenly spaced.
+                let x = 30.0 + i as f32 * 64.0 + [0.0, 14.0, -9.0, 6.0][i];
+                texture.eggs.push(x);
+                texture.oval(x, 9.5, (6.4, 8.6), 0.0, |u, v| {
+                    let band = (v.abs() - 0.3).abs() < 0.13;
+                    let light = if band { SNOW_WHITE } else { color };
+                    light.lerp(Rgb(40.0, 30.0, 60.0), 0.3 * (u * u + v * v))
+                });
+                for (dx, crest) in (-6i32..=6).map(|dx| (dx, 18.5 - dx.pow(2) as f32 * 0.2)) {
+                    texture.crest[(x as i32 + dx) as usize] = crest;
+                }
+            }
+        }
+        Some(texture)
+    }
+
+    /// Cover it with ovals of these colors, half as large as `size` says.
+    fn scatter(&mut self, rng: &mut fastrand::Rng, colors: &[Rgb], n: usize, size: (f32, f32)) {
+        for _ in 0..n {
+            let color = colors[rng.usize(..colors.len())];
+            let (x, y) = (rng.f32() * TEXTURE.0 as f32, rng.f32() * TEXTURE.1 as f32);
+            let scale = 0.75 + 0.5 * rng.f32();
+            let size = (size.0 * scale, size.1 * scale);
+            let angle = (rng.f32() - 0.5) * 2.4;
+            self.oval(x, y, size, angle, |u, v| {
+                let vein = v.abs() < 0.16;
+                let dark = 0.42 * (u * u + v * v).powi(2) + if vein { 0.16 } else { 0.0 };
+                color.lerp(Rgb(70.0, 30.0, 30.0), dark)
+            });
+        }
+    }
+
+    fn oval(&mut self, cx: f32, cy: f32, size: (f32, f32), angle: f32, color: impl Fn(f32, f32) -> Rgb) {
+        let (w, h) = TEXTURE;
+        let reach = size.0.max(size.1).ceil() as i32;
+        let (sin, cos) = angle.sin_cos();
+        for y in cy as i32 - reach..=cy as i32 + reach {
+            for x in cx as i32 - reach..=cx as i32 + reach {
+                let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+                let (u, v) = ((dx * cos + dy * sin) / size.0, (dy * cos - dx * sin) / size.1);
+                if u * u + v * v <= 1.0 && (0..h as i32).contains(&y) {
+                    self.colors[y as usize * w + x.rem_euclid(w as i32) as usize] = color(u, v);
+                }
+            }
+        }
+    }
+
+    /// The color `x` pixels from the start of a pile and `up` from its bottom.
+    fn color(&self, x: f32, up: f32) -> Rgb {
+        let row = (up.max(0.0) as usize).min(TEXTURE.1 - 1);
+        self.colors[row * TEXTURE.0 + Self::column(x)]
+    }
+
+    /// How far `column` is from the middle of the egg there, if there is one.
+    fn from_egg(&self, column: f32) -> Option<f32> {
+        let at = column.rem_euclid(TEXTURE.0 as f32);
+        let mut away = self.eggs.iter().map(|egg| at - egg);
+        away.find(|d| d.abs() <= EGG_HALF)
+    }
+
+    fn column(x: f32) -> usize {
+        (x.floor() as i32).rem_euclid(TEXTURE.0 as i32) as usize
+    }
 }
 
 /// A pixel box `[x0, x1) x [y0, y1)`, not yet clipped to the buffer.
@@ -58,6 +215,16 @@ impl Painter {
             needs_full_clear: true,
             windows: Vec::new(),
             clip: Vec::new(),
+            texture: None,
+        }
+    }
+
+    /// The same, for piles of something else than snow.
+    #[cfg(target_os = "macos")]
+    pub fn of(ground: Ground, width: i32, height: i32) -> Self {
+        Self {
+            texture: Texture::new(ground),
+            ..Self::new(width, height)
         }
     }
 
@@ -141,6 +308,10 @@ impl Painter {
                     window_edges,
                 } => {
                     let crest = top_y.min(left_top_y).min(right_top_y) - PILE_UNEVENNESS_PX - 1.0;
+                    let crest = match &self.texture {
+                        Some(_) => crest.min(base_y - TEXTURE.1 as f32),
+                        None => crest,
+                    };
                     select_clip(
                         &mut self.clip,
                         &self.windows[..behind.min(all)],
@@ -160,6 +331,7 @@ impl Painter {
                         anchor_x,
                         full_height,
                         window_edges,
+                        self.texture.as_ref(),
                     ));
                 }
             }
@@ -172,7 +344,7 @@ impl Painter {
 pub struct Rgb(pub f32, pub f32, pub f32);
 
 impl Rgb {
-    fn lerp(self, other: Rgb, t: f32) -> Rgb {
+    pub fn lerp(self, other: Rgb, t: f32) -> Rgb {
         Rgb(
             lerp(self.0, other.0, t),
             lerp(self.1, other.1, t),
@@ -442,7 +614,7 @@ pub fn crystal_sheet(
 /// A `width * height` image, each pixel as `color_at` its center says: a colour
 /// and its opacity, or nothing.
 #[cfg(target_os = "macos")]
-fn paint(
+pub fn paint(
     width: i32,
     height: i32,
     mut color_at: impl FnMut(f32, f32) -> Option<(Rgb, f32)>,
@@ -460,7 +632,8 @@ fn paint(
 
 /// A snowball, lit from the top left, filling 80% of the image.
 #[cfg(target_os = "macos")]
-pub fn ball_sprite(size: i32) -> Vec<Bgra> {
+pub fn ball_sprite(size: i32, ground: Ground) -> Vec<Bgra> {
+    let (light, deep) = ground.tones();
     let (c, r) = (size as f32 / 2.0, size as f32 * 0.4);
     paint(size, size, |x, y| {
         let (dx, dy) = ((x - c) / r, (y - c) / r);
@@ -469,14 +642,14 @@ pub fn ball_sprite(size: i32) -> Vec<Bgra> {
         let edge = (lumps - dx.hypot(dy)) * r;
         let shade = smoothstep(0.2, 1.7, (dx + 0.4).hypot(dy + 0.5));
         let grain = 0.04 * (x * 1.7).sin() * (y * 1.3).cos();
-        let deep = Rgb(150.0, 175.0, 215.0);
-        (edge > 0.0).then(|| (SNOW_WHITE.lerp(deep, (shade + grain).clamp(0.0, 1.0)), edge.min(1.0)))
+        (edge > 0.0).then(|| (light.lerp(deep, (shade + grain).clamp(0.0, 1.0)), edge.min(1.0)))
     })
 }
 
 /// What a snowball leaves on a window: a blot with drops around it.
 #[cfg(target_os = "macos")]
-pub fn splat_sprite(size: i32) -> Vec<Bgra> {
+pub fn splat_sprite(size: i32, ground: Ground) -> Vec<Bgra> {
+    let (light, deep) = ground.tones();
     let (c, r) = (size as f32 / 2.0, size as f32 * 0.24);
     let drops: Vec<(f32, f32, f32)> = (0..11)
         .map(|i| {
@@ -493,7 +666,7 @@ pub fn splat_sprite(size: i32) -> Vec<Bgra> {
             .iter()
             .map(|&(px, py, pr)| pr - (x - px).hypot(y - py))
             .fold(outline - dx.hypot(dy), f32::max);
-        let rgb = SNOW_WHITE.lerp(PILE_SHADE, smoothstep(-r, r, dy));
+        let rgb = light.lerp(deep, 0.5 * smoothstep(-r, r, dy));
         (edge > 0.0).then(|| (rgb, 0.92 * (edge / 2.0).min(1.0)))
     })
 }
@@ -669,6 +842,7 @@ fn draw_pile(
     anchor_x: f32,
     full_height: f32,
     window_edges: Option<(f32, f32)>,
+    texture: Option<&Texture>,
 ) -> Option<PixelBox> {
     let x0 = left.floor() as i32;
     let x1 = right.ceil() as i32;
@@ -684,8 +858,16 @@ fn draw_pile(
     let center = (left + right) * 0.5;
     let (mut min_row, mut max_row) = (i32::MAX, i32::MIN);
 
+    let inset_at = |px: f32| window_edges.map_or(f32::MAX, |(l, r)| (px - l).min(r - px));
+
     for x in x0..x1 {
         let px = x as f32 + 0.5;
+        // An egg on a rounded corner would be bent: petals lie there instead.
+        let column = px - anchor_x;
+        let column = match texture.and_then(|t| t.from_egg(column)) {
+            Some(d) if inset_at(px - d) < LARGE_CORNER_RADIUS + EGG_HALF => EGGLESS + d,
+            _ => column,
+        };
         // Interpolate the surface between this centre and the neighbour on the
         // side `px` lies on. `t` is 0 at the centre and 1 at the neighbour
         // centre (one bucket width away), clamped so the span never reaches
@@ -705,10 +887,14 @@ fn draw_pile(
         let depth = (base_y - surface).max(0.0);
         let lumpiness = (depth / full_height.max(1.0)).min(1.0);
         let surface = surface + pile_wobble(px - anchor_x) * lumpiness;
+        let surface = match texture {
+            Some(t) if depth > 3.0 => surface.min(base_y - t.crest[Texture::column(column)]),
+            _ => surface,
+        };
 
         // Bend the snow around the window's rounded corners, drooping further
         // where there is enough of it.
-        let inset = window_edges.map_or(f32::MAX, |(l, r)| (px - l).min(r - px));
+        let inset = inset_at(px);
         let drop = corner_drop(CORNER_RADIUS, inset);
         let thickness = (base_y - surface).max(0.0);
         let droop = corner_drop(LARGE_CORNER_RADIUS, inset).min(drop + thickness * 3.0);
@@ -728,14 +914,19 @@ fn draw_pile(
         min_row = min_row.min(top_row);
         max_row = max_row.max(y_end);
         let coverage = 1.0 - (surface - surface.floor());
-        blend(buf, width, height, clip, x, top_row, SNOW_WHITE, coverage * PILE_BODY_ALPHA);
+        let color = |y: i32| texture.map(|t| t.color(column, base_y - y as f32 - 0.5));
+        let crest = color(top_row).unwrap_or(SNOW_WHITE);
+        blend(buf, width, height, clip, x, top_row, crest, coverage * PILE_BODY_ALPHA);
 
         // Solid body from the next row down to the base: bright along the
         // crest, shading to a soft icy blue toward the bottom.
         let body = (base_y - surface - PILE_HIGHLIGHT_PX).max(1.0);
         for y in top_row + 1..y_end {
             let t = ((y as f32 + 0.5 - surface - PILE_HIGHLIGHT_PX) / body).clamp(0.0, 1.0);
-            let rgb = SNOW_WHITE.lerp(PILE_SHADE, t * t * 0.85);
+            let rgb = match color(y) {
+                Some(rgb) => rgb.lerp(Rgb(60.0, 40.0, 40.0), t * t * 0.22),
+                None => SNOW_WHITE.lerp(PILE_SHADE, t * t * 0.85),
+            };
             blend(buf, width, height, clip, x, y, rgb, PILE_BODY_ALPHA);
         }
     }
@@ -777,18 +968,22 @@ fn pile_wobble(u: f32) -> f32 {
 
 /// Hermite smoothstep of `x` between `e0` and `e1`.
 #[inline]
-fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
 /// Tinsel about `thick` pixels wide along each of `paths`.
 #[cfg(target_os = "macos")]
-pub fn tinsel_sprite(width: i32, height: i32, thick: f32, paths: &[Vec<(f32, f32)>]) -> Vec<Bgra> {
+pub fn tinsel_sprite(
+    width: i32,
+    height: i32,
+    thick: f32,
+    paths: &[Vec<(f32, f32)>],
+    (greens, glints): ([Rgb; 3], [Rgb; 3]),
+) -> Vec<Bgra> {
     let mut buf = vec![Bgra { b: 0, g: 0, r: 0, a: 0 }; (width * height) as usize];
     let mut rng = fastrand::Rng::with_seed(24);
-    let greens = [Rgb(24.0, 92.0, 50.0), Rgb(38.0, 128.0, 66.0), Rgb(72.0, 168.0, 88.0)];
-    let glints = [Rgb(255.0, 206.0, 84.0), Rgb(222.0, 58.0, 60.0), Rgb(240.0, 246.0, 250.0)];
     for pair in paths.iter().flat_map(|p| p.windows(2)) {
         let (from, to) = (pair[0], pair[1]);
         let steps = (to.0 - from.0).hypot(to.1 - from.1).ceil().max(1.0) as i32;
@@ -911,9 +1106,10 @@ pub fn bauble_sprite(width: i32, height: i32, (r, g, b): (u8, u8, u8)) -> Vec<Bg
 pub const HOUSE_SIZE: (i32, i32) = (40, 44);
 
 /// A pixel-art gingerbread house with light in `lit` of its three windows, and
-/// smoke from the chimney or not.
+/// smoke from the chimney or not. Its colors are those of the roof, the walls,
+/// the gable and the ground.
 #[cfg(target_os = "macos")]
-pub fn house_sprite(lit: usize, smoke: bool) -> Vec<Bgra> {
+pub fn house_sprite(lit: usize, smoke: bool, [roof, walls, gable, ground]: [Rgb; 4]) -> Vec<Bgra> {
     let (w, h) = HOUSE_SIZE;
     let outline = Rgb(66.0, 34.0, 22.0);
     let icing = Rgb(255.0, 255.0, 255.0);
@@ -937,19 +1133,19 @@ pub fn house_sprite(lit: usize, smoke: bool) -> Vec<Bgra> {
         }
         let rgb = if y >= 42 {
             // On the snow.
-            (m < 19).then_some(icing)
+            (m < 19).then_some(ground)
         } else if (0..3).contains(&slope) && m < 19 {
-            Some(icing)
+            Some(roof)
         } else if slope >= 3 && y < 27 && m < 16 {
             if m * m + (y - 21).pow(2) <= 4 {
                 Some(light(lit > 2))
             } else if m * m + (y - 21).pow(2) <= 9 {
                 Some(icing)
             } else {
-                Some(Rgb(150.0, 84.0, 44.0))
+                Some(gable)
             }
         } else if (28..33).contains(&x) && (9..22).contains(&y) {
-            Some(if y < 11 { icing } else { outline })
+            Some(if y < 11 { roof } else { outline })
         } else if y >= 27 && m < 16 {
             if m == 15 {
                 Some(outline)
@@ -965,7 +1161,7 @@ pub fn house_sprite(lit: usize, smoke: bool) -> Vec<Bgra> {
             } else {
                 pane(6, 31, lit > 0)
                     .or_else(|| pane(28, 31, lit > 1))
-                    .or(Some(Rgb(190.0, 114.0, 58.0)))
+                    .or(Some(walls))
             }
         } else {
             None

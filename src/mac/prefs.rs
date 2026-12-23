@@ -17,8 +17,9 @@ const THUMBNAIL: &str = "show-thumbnail";
 /// Set while the thumbnail is off because of us, so that only we undo it.
 const WE_HID_THUMBNAIL: &str = "hidSystemThumbnail";
 
-/// The submenu that also has the amount of snow.
-pub const FALLING_SNOW: &str = "❄️ Falling snow";
+/// The submenus that also have the choice of the season and the amount of snow.
+pub const SEASON: &str = "📅 Season";
+pub const FALLING_SNOW: &str = "❄️ What falls";
 
 /// What can be switched on and off in the menu, all but one on at first.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,6 +36,7 @@ pub enum Feature {
     SnowOnDock,
     SnowAtBottom,
     Snowballs,
+    Gust,
     Elf,
     /// The elf waits in a house whose windows show the battery.
     House,
@@ -50,11 +52,32 @@ pub enum Feature {
     TagBulbs,
     /// The lights on decorated folders on the desktop.
     BlinkingFolders,
+    /// The sun, in summer and autumn.
+    Sun,
+    // What there is in summer, and in autumn.
+    Dandelions,
+    Butterflies,
+    Bubbles,
+    Fireflies,
+    Leaves,
+    Rain,
 }
 
 impl Feature {
     /// The submenus of the menu, with what is in them.
-    pub const GROUPS: [(&str, &[Feature]); 5] = [
+    pub const GROUPS: [(&str, &[Feature]); 6] = [
+        (
+            SEASON,
+            &[
+                Feature::Sun,
+                Feature::Dandelions,
+                Feature::Butterflies,
+                Feature::Bubbles,
+                Feature::Fireflies,
+                Feature::Leaves,
+                Feature::Rain,
+            ],
+        ),
         (
             FALLING_SNOW,
             &[
@@ -65,17 +88,18 @@ impl Feature {
             ],
         ),
         (
-            "🏔 Settled snow",
+            "🏔 What settles",
             &[
                 Feature::SnowOnWindows,
                 Feature::SnowPilesUp,
                 Feature::SnowOnDock,
                 Feature::SnowAtBottom,
                 Feature::Snowballs,
+                Feature::Gust,
             ],
         ),
         (
-            "🎅 Santa and the elf",
+            "🎅 Who comes by",
             &[Feature::Sleigh, Feature::Elf, Feature::House],
         ),
         (
@@ -102,23 +126,31 @@ impl Feature {
 
     pub fn title(self) -> &'static str {
         match self {
-            Feature::Eco => "🔋 Eco: snow and Santa come by every 2 minutes",
-            Feature::FallingSnow => "🌨 Falling snow",
-            Feature::SmoothSnow => "🎞 Smooth snowfall (switch off on old Macs)",
-            Feature::TrueWinter => "🔬 True Winter: 160 real snowflake shapes",
-            Feature::SnowOnWindows => "💻 Snow on windows",
-            Feature::SnowPilesUp => "🗻 Snow from one window piles up on another",
-            Feature::SnowOnDock => "🗂 Snow on the Dock",
-            Feature::Elf => "🧝 Elf in the corner (click it to sweep snow)",
-            Feature::House => "🏠 Gingerbread house for the elf (shows the battery)",
+            Feature::Eco => "🔋 Eco: all of it for a moment every 2 minutes",
+            Feature::FallingSnow => "🌨 Snow, petals, leaves… fall",
+            Feature::SmoothSnow => "🎞 Smooth motion (switch off on old Macs)",
+            Feature::TrueWinter => "🔬 True Nature: real kinds of flakes, leaves…",
+            Feature::SnowOnWindows => "💻 On windows",
+            Feature::SnowPilesUp => "🗻 From one window onto another",
+            Feature::SnowOnDock => "🗂 On the Dock",
+            Feature::Elf => "🧝 The elf and others who sweep (click them)",
+            Feature::House => "🏠 A house for them (shows the battery)",
             Feature::Notes => "📝 Notes on baubles at the top of the screen",
-            Feature::SnowAtBottom => "⬇️ Snow at the bottom of the screen",
-            Feature::Snowballs => "⛄ Snowballs and snowmen (hold ⌥ and drag snow)",
-            Feature::Sleigh => "🎅 Santa's sleigh",
+            Feature::SnowAtBottom => "⬇️ At the bottom of the screen",
+            Feature::Snowballs => "⛄ Snowmen, dunes, castles… (hold ⌥ and drag)",
+            Feature::Gust => "💨 Gust of wind (hold ⌃ and swing the mouse)",
+            Feature::Sleigh => "🎅 Santa and others who fly by",
             Feature::Lights => "💡 Screenshot lights",
             Feature::DirectScreenshots => "📌 Screenshots go straight to the lights",
             Feature::ControlCenter => "🎀 Tinsel on Control Center",
             Feature::TagBulbs => "🏷 Bulbs for tags on the desktop (asks for access to Finder)",
+            Feature::Sun => "☀️ Sun and moon (click to change)",
+            Feature::Dandelions => "🌼 Summer: dandelion seeds",
+            Feature::Butterflies => "🦋 Summer: butterflies",
+            Feature::Bubbles => "🔵 Summer: soap bubbles",
+            Feature::Fireflies => "✨ Summer: fireflies at night",
+            Feature::Leaves => "🍁 Autumn: leaves",
+            Feature::Rain => "🌧 Autumn: rain",
             Feature::BlinkingFolders => "📁 Blinking lights on folders on the desktop",
         }
     }
@@ -137,18 +169,29 @@ impl Feature {
             Feature::Notes => "notes",
             Feature::SnowAtBottom => "snowAtBottom",
             Feature::Snowballs => "snowballs",
+            Feature::Gust => "gust",
             Feature::Sleigh => "sleigh",
             Feature::Lights => "lights",
             Feature::DirectScreenshots => "directScreenshots",
             Feature::ControlCenter => "controlCenter",
             Feature::TagBulbs => "tagBulbs",
+            Feature::Sun => "sun",
+            Feature::Dandelions => "dandelions",
+            Feature::Butterflies => "butterflies",
+            Feature::Bubbles => "bubbles",
+            Feature::Fireflies => "fireflies",
+            Feature::Leaves => "leaves",
+            Feature::Rain => "rain",
             Feature::BlinkingFolders => "blinkingFolders",
         }
     }
 
     pub fn enabled(self) -> bool {
         // The bulbs need access to the Finder, so the user has to ask for them.
-        let at_first = !matches!(self, Feature::TagBulbs | Feature::TrueWinter);
+        let at_first = !matches!(
+            self,
+            Feature::TagBulbs | Feature::TrueWinter | Feature::Rain
+        );
         read_bool(OWN, self.key()).unwrap_or(at_first)
     }
 
@@ -188,27 +231,37 @@ const NOTES_END: &str = "\u{1e}";
 
 /// The notes as they were saved.
 pub fn notes() -> Vec<String> {
-    let value = CFPreferencesCopyAppValue(
-        &CFString::from_static_str("noteTexts"),
-        &CFString::from_static_str(OWN),
-    );
-    let text = value.and_then(|v| v.downcast::<CFString>().ok());
-    let text = text.map(|t| t.to_string()).unwrap_or_default();
+    let text = text("noteTexts").unwrap_or_default();
     let notes = text.split(NOTES_END).filter(|n| !n.is_empty());
     notes.map(String::from).collect()
 }
 
 pub fn set_notes(notes: &[String]) {
+    set_text("noteTexts", &notes.join(NOTES_END));
+}
+
+/// Whether Easter is on the date of the Orthodox church where the user lives.
+pub fn orthodox_country() -> bool {
+    const COUNTRIES: [&str; 13] = [
+        "BG", "BY", "CY", "ET", "GE", "GR", "MD", "ME", "MK", "RO", "RS", "RU", "UA",
+    ];
+    // Like "ro_RO", from the system's own settings.
+    let locale = text("AppleLocale").unwrap_or_default();
+    let country = locale.split(['_', '-', '@']).skip(1);
+    country.into_iter().any(|c| COUNTRIES.contains(&c))
+}
+
+pub fn text(key: &'static str) -> Option<String> {
     let app = CFString::from_static_str(OWN);
-    let text = CFString::from_str(&notes.join(NOTES_END));
+    let value = CFPreferencesCopyAppValue(&CFString::from_static_str(key), &app)?;
+    Some(value.downcast::<CFString>().ok()?.to_string())
+}
+
+pub fn set_text(key: &'static str, text: &str) {
+    let app = CFString::from_static_str(OWN);
+    let text = CFString::from_str(text);
     // SAFETY: a string is a property list.
-    unsafe {
-        CFPreferencesSetAppValue(
-            &CFString::from_static_str("noteTexts"),
-            Some(text.as_ref()),
-            &app,
-        )
-    };
+    unsafe { CFPreferencesSetAppValue(&CFString::from_static_str(key), Some(text.as_ref()), &app) };
     CFPreferencesAppSynchronize(&app);
 }
 

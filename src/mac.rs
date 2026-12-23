@@ -25,7 +25,9 @@
 //! are readable without Screen Recording or Accessibility access. The lights
 //! ([`lights`]) read the screenshot folder; macOS may ask about that once.
 
+mod art;
 mod dock;
+mod drift;
 mod eco;
 mod elf;
 mod folders;
@@ -33,9 +35,11 @@ mod garland;
 mod lights;
 mod notes;
 mod prefs;
+mod season;
 mod sky;
 mod sleigh;
 mod snowballs;
+mod sun;
 mod tags;
 mod wraps;
 
@@ -67,7 +71,7 @@ use slint::ComponentHandle;
 
 use crate::config::{self, Intensity, Settings};
 use crate::geom::{Rect, Vec2};
-use crate::raster::{Bgra, Painter};
+use crate::raster::{Bgra, Ground, Painter};
 use crate::settings_window::{self, PreviewMonitor};
 use crate::sim::{self, Renderable, SnowField, Window};
 use crate::SettingsWindow;
@@ -80,6 +84,7 @@ use prefs::Feature;
 use sky::Sky;
 use sleigh::Santa;
 use snowballs::{Mouse, Snowballs};
+use sun::Sun;
 use tags::Desktop;
 use wraps::Design;
 
@@ -169,52 +174,81 @@ struct Surface {
     painter: Painter,
 }
 
+/// A clear picture shared with the window server, without a copy on each side.
+/// Its width must be a multiple of 16.
+fn shared_picture(width: i32, height: i32) -> Option<Retained<IOSurface>> {
+    let number = |n: i32| NSNumber::new_i32(n);
+    // SAFETY: the keys are constants exported by the IOSurface framework.
+    let keys: [&IOSurfacePropertyKey; 5] = unsafe {
+        [
+            IOSurfacePropertyKeyWidth,
+            IOSurfacePropertyKeyHeight,
+            IOSurfacePropertyKeyBytesPerElement,
+            IOSurfacePropertyKeyBytesPerRow,
+            IOSurfacePropertyKeyPixelFormat,
+        ]
+    };
+    let values = [
+        number(width),
+        number(height),
+        number(4),
+        number(width * 4),
+        number(i32::from_be_bytes(*b"BGRA")),
+    ];
+    let values: Vec<&AnyObject> = values.iter().map(|v| v.as_ref()).collect();
+    let properties = NSDictionary::from_slices(&keys, &values);
+    let io = IOSurface::initWithProperties(IOSurface::alloc(), &properties)?;
+    // `Painter` assumes rows without padding.
+    if io.bytesPerRow() != width as isize * 4 {
+        return None;
+    }
+    Some(io)
+}
+
+/// Change the pixels of a [`shared_picture`].
+fn change_pixels(io: &IOSurface, change: impl FnOnce(&mut [Bgra])) {
+    let len = (io.bytesPerRow() / 4 * io.height()) as usize;
+    io.lockWithOptions_seed(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
+    // SAFETY: the surface is locked and holds `len` 4-byte BGRA pixels.
+    change(unsafe {
+        std::slice::from_raw_parts_mut(io.baseAddress().as_ptr().cast::<Bgra>(), len)
+    });
+    io.unlockWithOptions_seed(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
+}
+
+/// A layer that shows a [`shared_picture`].
+fn shared_layer(io: &IOSurface) -> Retained<CALayer> {
+    let layer = CALayer::new();
+    // SAFETY: an IOSurface is a documented `contents` type.
+    unsafe { layer.setContents(Some(io)) };
+    layer
+}
+
+/// Hand the memory that was freed back to the system, which otherwise takes it
+/// only when it runs short. Drawing pictures leaves some megabytes.
+fn return_memory() {
+    // From libSystem, which every program links.
+    extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    // SAFETY: a null zone means all of them, and 0 as much as possible.
+    unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) };
+}
+
 impl Surface {
     fn new(width: i32, height: i32) -> Option<Self> {
-        let number = |n: i32| NSNumber::new_i32(n);
-        // SAFETY: the keys are constants exported by the IOSurface framework.
-        let keys: [&IOSurfacePropertyKey; 5] = unsafe {
-            [
-                IOSurfacePropertyKeyWidth,
-                IOSurfacePropertyKeyHeight,
-                IOSurfacePropertyKeyBytesPerElement,
-                IOSurfacePropertyKeyBytesPerRow,
-                IOSurfacePropertyKeyPixelFormat,
-            ]
-        };
-        let values = [
-            number(width),
-            number(height),
-            number(4),
-            number(width * 4),
-            number(i32::from_be_bytes(*b"BGRA")),
-        ];
-        let values: Vec<&AnyObject> = values.iter().map(|v| v.as_ref()).collect();
-        let properties = NSDictionary::from_slices(&keys, &values);
-        let io = IOSurface::initWithProperties(IOSurface::alloc(), &properties)?;
-        // `Painter` assumes rows without padding.
-        if io.bytesPerRow() != width as isize * 4 {
-            return None;
-        }
         Some(Self {
-            io,
-            painter: Painter::new(width, height),
+            io: shared_picture(width, height)?,
+            painter: Painter::of(season::ground().unwrap_or(Ground::Snow), width, height),
         })
     }
 
     fn draw(&mut self, windows: &[Rect], piles: &[Renderable]) {
-        let len = (self.io.bytesPerRow() / 4 * self.io.height()) as usize;
-        self.io
-            .lockWithOptions_seed(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
-        // SAFETY: the surface is locked and holds `len` 4-byte BGRA pixels.
-        let buf = unsafe {
-            std::slice::from_raw_parts_mut(self.io.baseAddress().as_ptr().cast::<Bgra>(), len)
-        };
-        self.painter.begin_frame(buf);
-        self.painter
-            .draw(buf, windows.iter().copied(), piles.iter().copied());
-        self.io
-            .unlockWithOptions_seed(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
+        change_pixels(&self.io, |buf| {
+            self.painter.begin_frame(buf);
+            self.painter
+                .draw(buf, windows.iter().copied(), piles.iter().copied());
+        });
     }
 }
 
@@ -236,6 +270,7 @@ struct Overlay {
     field: SnowField,
     snowballs: Snowballs,
     elf: Option<Elf>,
+    sun: Option<Sun>,
     /// Whether clicks on this display come to us instead of the windows below.
     captures_mouse: bool,
     visible: bool,
@@ -261,6 +296,7 @@ impl Overlay {
             field: SnowField::new(w as f32, h as f32, cfg),
             snowballs: Snowballs::default(),
             elf: None,
+            sun: None,
             captures_mouse: false,
             visible: false,
         };
@@ -294,6 +330,21 @@ impl Overlay {
         show(&self.sky.window, visible && self.sky_shows);
         if let Some(elf) = &mut self.elf {
             elf.set_visible(visible);
+        }
+        if let Some(sun) = &self.sun {
+            sun.set_visible(visible);
+        }
+    }
+
+    /// Have the sun in the corner, or not.
+    fn keep_sun(&mut self, mtm: MainThreadMarker, primary_height: f64) {
+        let keep = season::has_sun() && Feature::Sun.enabled();
+        if keep != self.sun.is_some() {
+            self.sun = keep.then(|| Sun::new(mtm));
+        }
+        if let Some(sun) = &mut self.sun {
+            sun.place(self.monitor.work_area, primary_height, season::night());
+            sun.set_visible(self.visible);
         }
     }
 
@@ -394,6 +445,14 @@ impl Overlay {
                 self.field.apply_cursor(p, CURSOR_RADIUS, CURSOR_STRENGTH);
             }
         }
+        if input.gust != 0.0 && self.sky.blow(input.gust) {
+            /// Leaves in the air at once: enough to look like all of them.
+            const MOST: usize = 260;
+            let places = self.field.blow(MOST);
+            if let Some(root) = self.window.contentView().and_then(|v| v.layer()) {
+                without_animation(|| self.snowballs.blow(&root, places, input.gust));
+            }
+        }
         self.field.step(dt);
 
         let mut loose = Vec::new();
@@ -464,6 +523,8 @@ struct Input {
     pressed: bool,
     /// Option is held to make snowballs.
     option: bool,
+    /// Which way a gust of wind blows, 1 for right and 0 for none.
+    gust: f32,
     santa: Santa,
     /// How visible the falling snow is, 0 to 1.
     snowfall: f32,
@@ -524,8 +585,12 @@ struct App {
     feature_items: Vec<Retained<NSButton>>,
     /// The choices of how much snow falls, in the order of [`AMOUNTS`].
     amount_items: Vec<Retained<NSButton>>,
+    /// The seasons, in the order of [`season::CHOICES`].
+    season_items: Vec<Retained<NSButton>>,
     snowing: bool,
     /// Eco mode is on.
+    /// Whether the mouse can make wind.
+    wind: bool,
     eco: bool,
     smooth: bool,
     spells: Spells,
@@ -593,6 +658,12 @@ define_class!(
             if let Some(&(intensity, _)) = AMOUNTS.get(sender.tag() as usize) {
                 with_app(|app| app.set_amount(intensity));
             }
+        }
+
+        #[unsafe(method(setSeason:))]
+        fn set_season(&self, sender: &NSButton) {
+            season::choose(sender.tag() as usize);
+            with_app(App::look_at_date);
         }
 
         /// The Finder's context menu, for the folders on `pasteboard`. Named in
@@ -710,10 +781,17 @@ impl App {
             item
         };
         let mut amount_items = Vec::new();
+        let mut season_items = Vec::new();
         let mut feature_items = Vec::new();
         for (title, features) in Feature::GROUPS {
             let group = NSMenu::new(mtm);
             heading(&menu, title).setSubmenu(Some(&group));
+            if title == prefs::SEASON {
+                for (tag, (_, title, _)) in (0..).zip(season::CHOICES) {
+                    season_items.push(check(&group, title, sel!(setSeason:), tag));
+                }
+                group.addItem(&NSMenuItem::separatorItem(mtm));
+            }
             for feature in features {
                 let tag = feature_items.len() as isize;
                 let action = sel!(toggleFeature:);
@@ -721,7 +799,7 @@ impl App {
             }
             if title == prefs::FALLING_SNOW {
                 group.addItem(&NSMenuItem::separatorItem(mtm));
-                heading(&group, "How much snow falls");
+                heading(&group, "How much falls");
                 for (tag, (_, title)) in (0..).zip(AMOUNTS) {
                     amount_items.push(check(&group, title, sel!(setAmount:), tag));
                 }
@@ -767,7 +845,9 @@ impl App {
             toggle_item,
             feature_items,
             amount_items,
+            season_items,
             snowing: true,
+            wind: false,
             eco: false,
             smooth: true,
             spells: Spells::default(),
@@ -781,6 +861,7 @@ impl App {
             options: Input {
                 pressed: false,
                 option: false,
+                gust: 0.0,
                 santa: Santa::Off,
                 snowfall: 1.0,
             },
@@ -794,6 +875,7 @@ impl App {
     }
 
     fn start(&mut self) {
+        season::update();
         // Force a scan, and do not simulate the time spent paused.
         self.last_scan = None;
         self.last_tick = Instant::now();
@@ -806,6 +888,45 @@ impl App {
             overlay.set_visible(false);
         }
         self.start();
+    }
+
+    /// Turn day into night, or back.
+    fn toggle_night(&mut self) {
+        season::toggle_night();
+        self.apply_features();
+    }
+
+    fn show_choices(&self) {
+        for (i, item) in self.season_items.iter().enumerate() {
+            item.setState(match i == season::choice() {
+                true => NSControlStateValueOn,
+                false => NSControlStateValueOff,
+            });
+        }
+    }
+
+    /// Change to the season and the time of day that it is now.
+    fn look_at_date(&mut self) {
+        let before = (season::current(), season::night());
+        season::update();
+        if season::current() != before.0 {
+            // Everything there is belongs to the old season.
+            self.overlays.clear();
+            self.garland = None;
+            if let Some(lights) = &mut self.lights {
+                lights.rebuild();
+            }
+            if let Some(notes) = &self.notes {
+                notes.draw();
+            }
+            self.reconcile_overlays();
+            self.apply_features();
+            self.desktop.redo(primary_height(self.mtm));
+        } else if season::night() != before.1 {
+            self.apply_features();
+        } else {
+            self.show_choices();
+        }
     }
 
     fn set_amount(&mut self, intensity: Intensity) {
@@ -844,7 +965,9 @@ impl App {
         for (item, amount) in self.amount_items.iter().zip(AMOUNTS) {
             item.setState(state(self.settings.intensity == amount.0));
         }
+        self.show_choices();
         self.eco = Feature::Eco.enabled();
+        self.wind = Feature::Gust.enabled();
         self.smooth = Feature::SmoothSnow.enabled();
         // Show the result of a change at once.
         self.spells = Spells::default();
@@ -856,12 +979,14 @@ impl App {
             let frame = to_cocoa(overlay.monitor.bounds, primary_height);
             overlay.sky.place(frame, &cfg);
             overlay.keep_elf(self.mtm, elf, house, primary_height);
+            overlay.keep_sun(self.mtm, primary_height);
         }
         prefs::hide_system_thumbnail(lights && Feature::DirectScreenshots.enabled());
         let low_power = self.eco && self.power == Power::LowPowerMode;
         self.options = Input {
             pressed: false,
             option: Feature::Snowballs.enabled(),
+            gust: 0.0,
             santa: if !Feature::Sleigh.enabled() || low_power {
                 Santa::Off
             } else if self.eco {
@@ -922,6 +1047,8 @@ impl App {
             self.last_scan = Some(now);
             if now - self.last_battery_check >= POWER_CHECK_INTERVAL {
                 self.last_battery_check = now;
+                self.look_at_date();
+                return_memory();
                 let (house, height) = (self.house(), primary_height(self.mtm));
                 for overlay in self.overlays.iter_mut().filter(|_| house.is_some()) {
                     overlay.keep_elf(self.mtm, true, house, height);
@@ -956,6 +1083,7 @@ impl App {
             (primary_height(self.mtm) - mouse.y) as f32 + CURSOR_CENTER.1,
         );
         let path = cursor_path(self.cursor, cursor);
+        let old = self.cursor;
         let moved = cursor != self.cursor;
         self.cursor = cursor;
         if moved {
@@ -983,6 +1111,7 @@ impl App {
             pressed,
             option: self.options.option
                 && NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option),
+            gust: self.gust(old, cursor, dt),
             santa,
             snowfall,
         };
@@ -1038,7 +1167,8 @@ impl App {
         {
             sleigh_interval
         } else {
-            snow_interval
+            let frames = self.overlays.iter().map(|o| o.sky.frame());
+            snow_interval.max(frames.min().unwrap_or_default())
         };
         self.set_interval(interval);
     }
@@ -1092,6 +1222,19 @@ impl App {
             .then_some(Window { id, rect })
     }
 
+    /// Which way the wind blows, if Control is held and the mouse swung sideways.
+    fn gust(&self, from: (f32, f32), to: (f32, f32), dt: f32) -> f32 {
+        /// Points per second.
+        const SWING: f32 = 1200.0;
+        let (x, y) = (to.0 - from.0, to.1 - from.1);
+        let swung = x.abs() > SWING * dt.max(0.01) && x.abs() > 2.0 * y.abs();
+        let held = || NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Control);
+        match swung && self.wind && held() {
+            true => x.signum(),
+            false => 0.0,
+        }
+    }
+
     fn set_interval(&self, interval: Duration) {
         if self.timer.interval() != interval {
             self.timer.set_interval(interval);
@@ -1119,10 +1262,11 @@ impl App {
             Intensity::Medium => 0.75,
             Intensity::High | Intensity::Max => 1.0,
         };
+        let settles = season::ground().is_some();
         sim::Config {
             simulate_snowfall: false,
-            snow_on_windows: Feature::SnowOnWindows.enabled(),
-            snow_on_floor: Feature::SnowAtBottom.enabled(),
+            snow_on_windows: settles && Feature::SnowOnWindows.enabled(),
+            snow_on_floor: settles && Feature::SnowAtBottom.enabled(),
             loose_snow_settles: Feature::SnowPilesUp.enabled(),
             resize_keeps_snow: true,
             fall_speed: sim::Config::default().fall_speed * pace,
@@ -1151,6 +1295,7 @@ impl App {
                 None => Overlay::new(self.mtm, monitor, primary_height, cfg),
             };
             overlay.keep_elf(self.mtm, elf, house, primary_height);
+            overlay.keep_sun(self.mtm, primary_height);
             self.overlays.push(overlay);
         }
     }

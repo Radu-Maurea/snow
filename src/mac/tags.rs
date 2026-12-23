@@ -33,9 +33,10 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::CALayer;
 
+use super::season::{self, Season};
 use super::sky::{image, image_layer, overlay_window};
-use super::{folders, prefs, show, without_animation};
-use crate::raster;
+use super::{art, folders, prefs, show, without_animation};
+use crate::raster::{self, Bgra, Rgb};
 
 /// Just above the desktop icons, below every window.
 const LEVEL: isize = -20;
@@ -180,13 +181,18 @@ impl Desktop {
     }
 
     /// Switch the bulbs for tags and the blinking of folders on or off.
+    /// Everything looks different in another season.
+    pub fn redo(&mut self, height: f64) {
+        self.find_folders();
+        self.draw(height);
+        self.look_again();
+    }
+
     pub fn switch(&mut self, tags: bool, blink: bool, height: f64) {
         if (tags, blink) != (self.tags, self.blink) {
             (self.tags, self.blink) = (tags, blink);
             // At once, where the icons were last.
-            self.find_folders();
-            self.draw(height);
-            self.look_again();
+            self.redo(height);
         }
     }
 
@@ -369,6 +375,15 @@ impl Desktop {
     }
 }
 
+/// A bulb, or what there is instead in this season, in the color of a tag.
+fn tag_sprite(side: i32, color: u8) -> Vec<Bgra> {
+    let (r, g, b) = bulb_color(color);
+    match season::current() {
+        Season::Winter => raster::bulb_sprite(side, (r, g, b)),
+        season => art::charm_in(season, side, Rgb(r as f32, g as f32, b as f32), true),
+    }
+}
+
 fn draw_tags(root: &CALayer, icon: &Icon, style: &prefs::DesktopIcons, height: f64) {
     let colors = tag_colors(&icon.path());
     if colors.is_empty() {
@@ -379,11 +394,7 @@ fn draw_tags(root: &CALayer, icon: &Icon, style: &prefs::DesktopIcons, height: f
     // The first one is in front.
     for (i, color) in colors.iter().enumerate().rev() {
         let side = BULB * 2;
-        let bulb = image_layer(&image(
-            side,
-            side,
-            &raster::bulb_sprite(side, bulb_color(*color)),
-        ));
+        let bulb = image_layer(&image(side, side, &tag_sprite(side, *color)));
         bulb.setBounds(NSRect::new(
             NSPoint::ZERO,
             NSSize::new(BULB as f64, BULB as f64),

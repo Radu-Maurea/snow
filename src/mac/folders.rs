@@ -1,5 +1,5 @@
-//! "Christmas it!" and "Gift wrap it!": lights or a ribbon around the icon of a
-//! folder, from the Finder's context menu. Asking again takes them off.
+//! "Decorate it!" and "Gift wrap it!": lights, or what hangs on strings in this
+//! season, or a ribbon around the icon of a folder, from the Finder's context menu. Asking again takes them off.
 //!
 //! The Finder offers them because `Info.plist` lists them as services. The icon is
 //! an ordinary custom folder icon, so it costs nothing and stays without the
@@ -22,6 +22,7 @@ use objc2_core_graphics::{
 };
 use objc2_foundation::{NSPoint, NSProcessInfo, NSRect, NSSize, NSString};
 
+use super::season::{self, Season};
 use super::sky::image;
 use super::tags;
 use super::wraps::{self, Design, SIDE};
@@ -112,7 +113,11 @@ fn decorate(folder: &Path, design: Design) -> Option<()> {
         std::fs::create_dir_all(copy.parent()?).ok()?;
         std::fs::write(copy, tiff.to_vec()).ok()?;
     }
-    let picture = image(SIDE, SIDE, &wraps::wrap(design, &bare(folder)?, None));
+    let picture = image(
+        SIDE,
+        SIDE,
+        &wraps::wrap(design, season::current(), &bare(folder)?, None),
+    );
     let size = NSSize::new(SIDE as f64, SIDE as f64);
     let picture = NSImage::initWithCGImage_size(NSImage::alloc(), &picture, size);
     let c_path = c_path(folder)?;
@@ -157,12 +162,14 @@ fn set_icon(folder: &Path, icon: Option<&NSImage>) -> Option<()> {
         .then_some(())
 }
 
-/// The design, its version, and the color of the folder's tag.
+/// The design, its version, the color of the folder's tag, and the season.
 fn mark_for(folder: &Path, design: Design) -> String {
-    format!(
-        "{design:?} {VERSION} {:?}",
-        tags::tag_colors(folder).first()
-    )
+    let color = tags::tag_colors(folder).first().copied();
+    match season::current() {
+        // As it was when there was only winter.
+        Season::Winter => format!("{design:?} {VERSION} {color:?}"),
+        season => format!("{design:?} {VERSION} {color:?} {season:?}"),
+    }
 }
 
 /// Folders decorated by the first version have another mark, for lights.
@@ -287,10 +294,10 @@ fn bare(folder: &Path) -> Option<Vec<Bgra>> {
 pub fn dark_lights(folder: &Path, side: i32) -> Option<Vec<CFRetained<CGImage>>> {
     let design = design_of(&mark(folder)?);
     let bare = bare(folder)?;
-    let lit = wraps::wrap(design, &bare, None);
+    let lit = wraps::wrap(design, season::current(), &bare, None);
     (0..wraps::PHASES)
         .map(|phase| {
-            let mut dark = wraps::wrap(design, &bare, Some(phase));
+            let mut dark = wraps::wrap(design, season::current(), &bare, Some(phase));
             for (d, l) in dark.iter_mut().zip(&lit) {
                 if (d.b, d.g, d.r, d.a) == (l.b, l.g, l.r, l.a) {
                     *d = Bgra {

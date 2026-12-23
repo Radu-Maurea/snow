@@ -3,14 +3,30 @@
 use objc2::rc::Retained;
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSWindow;
+use objc2_core_foundation::CFRetained;
+use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::CALayer;
 
+use super::art;
 use super::lights::BULB_COLORS;
+use super::season::{self, Season};
 use super::sky::{image, image_layer, overlay_window};
 use super::{show, to_cocoa, without_animation};
 use crate::geom::Rect;
 use crate::raster;
+
+/// What hangs on strings and garlands in this season: bulbs, or eggs, shells and
+/// the like. Each picture is `side` pixels wide.
+pub fn charms(side: i32) -> [CFRetained<CGImage>; 4] {
+    std::array::from_fn(|i| {
+        let pixels = match season::current() {
+            Season::Winter => raster::bulb_sprite(side, BULB_COLORS[i]),
+            season => art::charm(season, side, i),
+        };
+        image(side, side, &pixels)
+    })
+}
 
 /// Points along a garland hanging from `from` to `to`, `sag` deep.
 pub fn swag(from: (f32, f32), to: (f32, f32), sag: f32) -> Vec<(f32, f32)> {
@@ -96,14 +112,12 @@ impl PanelGarland {
                 .iter()
                 .map(|p| p.iter().map(|&(x, y)| (x * 2.0, y * 2.0)).collect())
                 .collect();
-            let tinsel = raster::tinsel_sprite(w * 2, h * 2, 15.0, &scaled);
+            let tinsel =
+                raster::tinsel_sprite(w * 2, h * 2, 15.0, &scaled, art::tinsel(season::current()));
             let tinsel = image_layer(&image(w * 2, h * 2, &tinsel));
             tinsel.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(w as f64, h as f64)));
             without_animation(|| root.addSublayer(&tinsel));
-            let pictures = BULB_COLORS.map(|c| {
-                let side = BULB as i32 * 2;
-                image(side, side, &raster::bulb_sprite(side, c))
-            });
+            let pictures = charms(BULB as i32 * 2);
             for (x, y) in paths.iter().flat_map(|p| spaced(p, 26.0)) {
                 let bulb = image_layer(&pictures[bulbs.len() % pictures.len()]);
                 bulb.setBounds(NSRect::new(

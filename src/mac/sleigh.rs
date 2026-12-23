@@ -1,5 +1,5 @@
 //! Santa's sleigh: crosses the sky now and then, behind the app windows, and
-//! drops presents when a snowball hits it.
+//! drops presents when a snowball hits it. In other seasons a bird or a witch.
 
 use objc2::rc::Retained;
 use objc2_core_foundation::{CFData, CFRetained, CGAffineTransform};
@@ -7,6 +7,8 @@ use objc2_core_graphics::{CGColorRenderingIntent, CGDataProvider, CGImage};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::{kCAFilterNearest, CALayer};
 
+use super::art;
+use super::season::{self, Flyer};
 use super::sky::{image, image_layer};
 use crate::geom::Vec2;
 use crate::raster;
@@ -63,20 +65,38 @@ pub enum Santa {
 /// The sleigh over one display. Everything is drawn into the sky's layer.
 pub struct Sleigh {
     picture: Option<CFRetained<CGImage>>,
+    /// On screen.
+    size: (f32, f32),
+    who: Flyer,
     flight: Option<Flight>,
     presents: Vec<Present>,
     until_next: f32,
 }
 
 impl Sleigh {
-    pub fn new() -> Self {
+    pub fn new(who: Flyer) -> Self {
+        let (w, h) = art::FLYER;
+        let (picture, size) = match who {
+            Flyer::Santa => (decode_png(include_bytes!("../../assets/sleigh.png")), SIZE),
+            _ => (
+                Some(image(w * art::FRAMES, h, &art::flyer(who))),
+                // 2 points for each pixel.
+                (w as f32 * 2.0, h as f32 * 2.0),
+            ),
+        };
         Self {
-            picture: decode_png(include_bytes!("../../assets/sleigh.png")),
+            picture,
+            size,
+            who,
             flight: None,
             presents: Vec::new(),
             // The first one soon, so it is clear that there is one.
             until_next: 5.0,
         }
+    }
+
+    pub fn who(&self) -> Flyer {
+        self.who
     }
 
     /// Move on by `dt` seconds in a sky of `size` points shown by `view`.
@@ -103,7 +123,10 @@ impl Sleigh {
                 *t += dt;
                 tilt += (*t * 11.0).sin() * 0.4 * (-*t * 1.6).exp();
             }
-            f.layer.setContentsRect(frame_rect(arm_frame(f.time)));
+            f.layer.setContentsRect(frame_rect(match self.who {
+                Flyer::Santa => arm_frame(f.time),
+                _ => wing_frame(f.time),
+            }));
             f.layer.setPosition(in_layer(f.pos, size.1));
             let (sin, cos) = (tilt as f64).sin_cos();
             let flip = f.direction as f64;
@@ -116,9 +139,9 @@ impl Sleigh {
                 ty: 0.0,
             });
             let gone = if f.direction > 0.0 {
-                f.pos.x > size.0 + SIZE.0
+                f.pos.x > size.0 + self.size.0
             } else {
-                f.pos.x < -SIZE.0
+                f.pos.x < -self.size.0
             };
             if gone {
                 f.layer.removeFromSuperlayer();
@@ -149,14 +172,14 @@ impl Sleigh {
         layer.setMagnificationFilter(unsafe { kCAFilterNearest });
         layer.setBounds(NSRect::new(
             NSPoint::ZERO,
-            NSSize::new(SIZE.0 as f64, SIZE.1 as f64),
+            NSSize::new(self.size.0 as f64, self.size.1 as f64),
         ));
         view.addSublayer(&layer);
         let direction = if fastrand::bool() { 1.0 } else { -1.0 };
         let start = if direction > 0.0 {
-            -SIZE.0
+            -self.size.0
         } else {
-            size.0 + SIZE.0
+            size.0 + self.size.0
         };
         let level = size.1 * (0.12 + fastrand::f32() * 0.5);
         self.flight = Some(Flight {
@@ -179,15 +202,18 @@ impl Sleigh {
         let Some(f) = &mut self.flight else {
             return false;
         };
-        if (p.x - f.pos.x).abs() > SIZE.0 / 2.0 || (p.y - f.pos.y).abs() > SIZE.1 / 2.0 {
+        if (p.x - f.pos.x).abs() > self.size.0 / 2.0 || (p.y - f.pos.y).abs() > self.size.1 / 2.0 {
             return false;
         }
         f.since_hit = Some(0.0);
         // The sack is at the back.
-        let from = Vec2::new(f.pos.x - f.direction * SIZE.0 * 0.38, f.pos.y);
+        let from = Vec2::new(f.pos.x - f.direction * self.size.0 * 0.38, f.pos.y);
         for i in 0..PRESENTS {
             let colors = [(179, 36, 47), (47, 138, 90), (90, 169, 255)];
-            let pixels = raster::present_sprite(PRESENT_SIZE * 2, colors[i % colors.len()]);
+            let pixels = match self.who {
+                Flyer::Santa => raster::present_sprite(PRESENT_SIZE * 2, colors[i % colors.len()]),
+                _ => art::charm(season::current(), PRESENT_SIZE * 2, i),
+            };
             let layer = image_layer(&image(PRESENT_SIZE * 2, PRESENT_SIZE * 2, &pixels));
             let side = PRESENT_SIZE as f64;
             layer.setBounds(NSRect::new(NSPoint::ZERO, NSSize::new(side, side)));
@@ -205,7 +231,7 @@ impl Sleigh {
         true
     }
 
-    fn clear(&mut self) {
+    pub fn clear(&mut self) {
         for layer in self
             .flight
             .take()
@@ -227,6 +253,11 @@ fn arm_frame(time: f32) -> usize {
     } else {
         2
     }
+}
+
+/// Wings beat down, up and down again, or a cloak flaps.
+fn wing_frame(time: f32) -> usize {
+    [0, 1, 2, 1][(time * 7.0) as usize % 4]
 }
 
 /// The part of the picture that shows `frame`, as a fraction of it.
@@ -268,6 +299,7 @@ mod tests {
             assert!(frames.contains(&frame));
         }
         assert!(frames.iter().all(|&f| f < ARM_FRAMES));
+        assert_eq!([0.0, 0.15, 0.3, 0.45, 0.6].map(wing_frame), [0, 1, 2, 1, 0]);
     }
 
     #[test]

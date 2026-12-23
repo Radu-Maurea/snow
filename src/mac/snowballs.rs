@@ -1,17 +1,21 @@
 //! Snowballs: hold Option and drag through settled snow to roll one, let go to
 //! throw it. It bursts where it lands and leaves a splat on a window. A big one
-//! that is let go gently stays where it lands, and three make a snowman.
+//! that is let go gently stays where it lands, and three make a snowman. In other
+//! seasons it becomes a dune instead, and three make something else on it. A gust
+//! of wind blows all of it away.
 
 use objc2::rc::Retained;
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSPoint, NSRect, NSSize};
-use objc2_quartz_core::CALayer;
+use objc2_quartz_core::{kCAFilterNearest, CALayer};
 
-use super::sky::{image, image_layer};
+use super::season::Drift;
+use super::sky::{image, image_layer, loose_bit, turned};
 use super::sleigh::in_layer;
+use super::{art, season};
 use crate::geom::Vec2;
-use crate::raster;
+use crate::raster::{self, Ground};
 use crate::sim::{SnowField, Window};
 
 /// How close to the cursor snow is picked up.
@@ -52,6 +56,11 @@ const STACK_REACH: f32 = 8.0;
 const MAX_SNOWMEN: usize = 8;
 
 const SPRITE: i32 = 96;
+
+/// What the balls are made of.
+fn ground() -> Ground {
+    season::ground().unwrap_or(Ground::Snow)
+}
 
 /// The mouse during one tick, in local top-left points.
 pub struct Mouse<'a> {
@@ -151,6 +160,9 @@ struct Crumb {
     pos: Vec2,
     vel: Vec2,
     age: f32,
+    /// Seconds until it is gone.
+    life: f32,
+    gravity: f32,
 }
 
 /// The snowballs on one display.
@@ -206,9 +218,9 @@ impl Snowballs {
     ) {
         if self.held.is_none() && captured && mouse.pressed {
             if let Some(&pos) = mouse.path.last() {
-                let picture = self
-                    .ball
-                    .get_or_insert_with(|| image(SPRITE, SPRITE, &raster::ball_sprite(SPRITE)));
+                let picture = self.ball.get_or_insert_with(|| {
+                    image(SPRITE, SPRITE, &raster::ball_sprite(SPRITE, ground()))
+                });
                 let layer = image_layer(picture);
                 root.addSublayer(&layer);
                 self.held = Some(Ball {
@@ -253,7 +265,7 @@ impl Snowballs {
             ball.pos.y += ball.vel.y * dt;
             if ball.gentle {
                 let from_y = ball.pos.y - ball.vel.y * dt;
-                if let Some(ball) = self.stack(root, ball, from_y, windows, floor) {
+                if let Some(ball) = self.stack(root, ball, from_y, windows, field) {
                     ball.show(height);
                     self.flying.push(ball);
                 }
@@ -295,12 +307,13 @@ impl Snowballs {
 
         self.crumbs.retain_mut(|c| {
             c.age += dt;
-            c.vel.y += GRAVITY * dt;
+            c.vel.y += c.gravity * dt;
             c.pos.x += c.vel.x * dt;
             c.pos.y += c.vel.y * dt;
             c.layer.setPosition(in_layer(c.pos, height));
-            c.layer.setOpacity((1.0 - c.age / CRUMB_SECONDS).max(0.0));
-            let keep = c.age < CRUMB_SECONDS;
+            c.layer
+                .setOpacity((1.0 - (c.age / c.life).powi(2)).max(0.0));
+            let keep = c.age < c.life;
             if !keep {
                 c.layer.removeFromSuperlayer();
             }
@@ -336,9 +349,15 @@ impl Snowballs {
         ball: Ball,
         from_y: f32,
         windows: &[Window],
-        floor: f32,
+        field: &mut SnowField,
     ) -> Option<Ball> {
+        let (_, floor) = field.size();
         let (p, r) = (ball.pos, ball.radius());
+        // Only snow keeps its shape.
+        let falls_apart = ground() != Ground::Snow;
+        if falls_apart {
+            ball.layer.setOpacity(0.0);
+        }
         let unfinished = self.snowmen.iter_mut().find(|s| {
             s.balls.len() < 3
                 && (s.foot.x - p.x).abs() <= STACK_REACH + s.balls[0].1
@@ -347,7 +366,25 @@ impl Snowballs {
         });
         if let Some(snowman) = unfinished {
             snowman.balls.push((ball.layer, r));
-            if snowman.balls.len() == 3 {
+            if falls_apart {
+                field.heap(snowman.on, p.x, ball.snow);
+            }
+            let built = match snowman.balls.len() {
+                3 => art::built(season::current()),
+                _ => None,
+            };
+            if let Some(built) = built {
+                // As high as they are.
+                let (w, h) = art::BUILT;
+                let layer = image_layer(&image(w, h, &built));
+                // SAFETY: a constant exported by QuartzCore.
+                layer.setMagnificationFilter(unsafe { kCAFilterNearest });
+                let height = 2.0 * snowman.heights().0[1] as f64;
+                let size = NSSize::new(height * w as f64 / h as f64, height);
+                layer.setBounds(NSRect::new(NSPoint::ZERO, size));
+                root.addSublayer(&layer);
+                snowman.parts.push((layer, 1));
+            } else if snowman.balls.len() == 3 {
                 let side = SPRITE * 2;
                 // The picture, its ball, and how many times as wide it is.
                 let parts = [
@@ -377,8 +414,14 @@ impl Snowballs {
         let (on, offset, y) = match window {
             Some((_, w)) => (Some(w.id), p.x - w.rect.left as f32, w.rect.top as f32),
             None if p.y + r >= floor => (None, p.x, floor),
-            None => return Some(ball),
+            None => {
+                ball.layer.setOpacity(1.0);
+                return Some(ball);
+            }
         };
+        if falls_apart {
+            field.heap(on, p.x, ball.snow);
+        }
         if self.snowmen.len() >= MAX_SNOWMEN {
             let oldest = self.snowmen.remove(0);
             self.fall_apart(root, &oldest);
@@ -435,6 +478,49 @@ impl Snowballs {
         }
     }
 
+    /// Blow what lay at `places` away, to the right if `direction` is positive.
+    /// What is finished stands firm.
+    pub fn blow(&mut self, root: &CALayer, places: Vec<Vec2>, direction: f32) {
+        if ground() != Ground::Snow {
+            self.snowmen.retain(|s| {
+                let finished = !s.parts.is_empty();
+                if !finished {
+                    s.layers().for_each(|l| l.removeFromSuperlayer());
+                }
+                finished
+            });
+        }
+        let drift = match ground() {
+            Ground::Petals | Ground::Eggs => Some(Drift::Petals),
+            Ground::Leaves => Some(Drift::Leaves),
+            Ground::Snow | Ground::Sand => None,
+        };
+        let pictures: Vec<_> = match drift {
+            Some(drift) => {
+                let side = art::variety(drift, false).1 * 2;
+                let picture = |i| image(side, side, &art::drifter(drift, side, i));
+                (0..4).map(picture).collect()
+            }
+            None => vec![loose_bit()],
+        };
+        let side = drift.map_or(9.0, |d| art::variety(d, false).1 as f64 * 0.8);
+        for (i, pos) in places.into_iter().enumerate() {
+            let layer = image_layer(&pictures[i % pictures.len()]);
+            layer.setBounds(NSRect::new(NSPoint::ZERO, NSSize::new(side, side)));
+            layer.setAffineTransform(turned(fastrand::f64() * std::f64::consts::TAU));
+            root.addSublayer(&layer);
+            let speed = 350.0 + 900.0 * fastrand::f32();
+            self.crumbs.push(Crumb {
+                layer,
+                pos,
+                vel: Vec2::new(direction * speed, -60.0 - 260.0 * fastrand::f32()),
+                age: 0.0,
+                life: 1.2 + 1.4 * fastrand::f32(),
+                gravity: 130.0,
+            });
+        }
+    }
+
     /// Knock over the snowmen between `left` and `right` on a surface.
     pub fn topple(&mut self, root: &CALayer, on: Option<u64>, left: f32, right: f32) {
         let (hit, kept) = std::mem::take(&mut self.snowmen)
@@ -460,7 +546,7 @@ impl Snowballs {
     fn crumble(&mut self, root: &CALayer, p: Vec2, radius: f32) {
         let picture = self
             .ball
-            .get_or_insert_with(|| image(SPRITE, SPRITE, &raster::ball_sprite(SPRITE)));
+            .get_or_insert_with(|| image(SPRITE, SPRITE, &raster::ball_sprite(SPRITE, ground())));
         for _ in 0..6 + radius as usize {
             let layer = image_layer(picture);
             let side = 4.0 + fastrand::f64() * 5.0;
@@ -473,6 +559,8 @@ impl Snowballs {
                 pos: p,
                 vel: Vec2::new(cos * speed, sin * speed - 120.0),
                 age: 0.0,
+                life: CRUMB_SECONDS,
+                gravity: GRAVITY,
             });
         }
     }
@@ -483,7 +571,7 @@ impl Snowballs {
         }
         let picture = self
             .splat
-            .get_or_insert_with(|| image(SPRITE, SPRITE, &raster::splat_sprite(SPRITE)));
+            .get_or_insert_with(|| image(SPRITE, SPRITE, &raster::splat_sprite(SPRITE, ground())));
         let layer = image_layer(picture);
         let side = radius as f64 * 5.0;
         layer.setBounds(NSRect::new(NSPoint::ZERO, NSSize::new(side, side)));
@@ -571,6 +659,23 @@ mod tests {
         assert!(unsafe { root.sublayers() }.is_none_or(|l| l.is_empty()));
     }
 
+    fn step(
+        balls: &mut Snowballs,
+        root: &CALayer,
+        field: &mut SnowField,
+        windows: &[Window],
+        ticks: usize,
+    ) {
+        let mouse = Mouse {
+            path: &[],
+            pressed: false,
+            option: false,
+        };
+        for _ in 0..ticks {
+            balls.advance(root, 600.0, &mouse, false, windows, field, |_| false, 0.016);
+        }
+    }
+
     #[test]
     fn three_gentle_balls_make_a_snowman_until_it_is_hit_or_swept() {
         let window = Window {
@@ -604,23 +709,6 @@ mod tests {
             assert!(!balls.active(), "a snowman at rest costs nothing");
             (root, balls, field)
         };
-        fn step(
-            balls: &mut Snowballs,
-            root: &CALayer,
-            field: &mut SnowField,
-            windows: &[Window],
-            ticks: usize,
-        ) {
-            let mouse = Mouse {
-                path: &[],
-                pressed: false,
-                option: false,
-            };
-            for _ in 0..ticks {
-                balls.advance(root, 600.0, &mouse, false, windows, field, |_| false, 0.016);
-            }
-        }
-
         // Its window carries it along, and closing the window ends it.
         let (root, mut balls, mut field) = build(Some(7));
         let moved = Window {
@@ -659,5 +747,56 @@ mod tests {
         assert_eq!(radius_for(0.0), MIN_RADIUS);
         assert!(radius_for(2000.0) > radius_for(800.0));
         assert_eq!(radius_for(1e9), MAX_RADIUS);
+    }
+
+    #[test]
+    fn balls_of_leaves_make_dunes_that_the_wind_takes() {
+        season::pretend(season::Season::Autumn);
+        let window = Window {
+            id: 7,
+            rect: Rect::new(100, 300, 700, 560),
+        };
+        let root = CALayer::new();
+        let mut balls = Snowballs::default();
+        let mut field = SnowField::new(800.0, 600.0, Config::default());
+        field.set_windows(&[window]);
+        let drop = |balls: &mut Snowballs, field: &mut SnowField| {
+            balls.flying.push(Ball {
+                layer: CALayer::new(),
+                pos: Vec2::new(400.0, 200.0),
+                vel: Vec2::new(0.0, 0.0),
+                snow: 2000.0,
+                airborne: 0.0,
+                gentle: true,
+            });
+            step(balls, &root, field, &[window], 60);
+        };
+        drop(&mut balls, &mut field);
+        let one = field.window_pile_at(7, 400.0);
+        assert!(one > 15.0, "{one}");
+        drop(&mut balls, &mut field);
+        assert!(field.window_pile_at(7, 400.0) > one);
+        assert_eq!(
+            field.window_pile_at(7, 120.0),
+            field.window_pile_at(7, 680.0)
+        );
+
+        let places = field.blow(200);
+        assert!(!places.is_empty() && places.len() <= 200);
+        assert_eq!(field.window_pile_at(7, 400.0), 0.0);
+        balls.blow(&root, places, 1.0);
+        // Nothing was finished, so nothing stands.
+        assert!(balls.snowmen.is_empty() && balls.busy());
+        step(&mut balls, &root, &mut field, &[window], 300);
+        assert!(!balls.busy());
+
+        // Three make a scarecrow, which stands firm.
+        for _ in 0..3 {
+            drop(&mut balls, &mut field);
+        }
+        assert_eq!(balls.snowmen[0].parts.len(), 1);
+        let places = field.blow(200);
+        balls.blow(&root, places, -1.0);
+        assert_eq!(balls.snowmen.len(), 1);
     }
 }

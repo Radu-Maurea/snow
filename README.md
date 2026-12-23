@@ -60,7 +60,8 @@ and notes, and decorations:
 - **Smooth snowfall** (on at first): snow moves 30 times a second. How often it
   moves is what costs, so on an old Mac switch this off: then it is 10 times on
   Low, 15 on Medium, 20 on High and 30 on Ultra. Eco does the same on battery.
-- **True Winter** (off at first): the flakes have the shapes of 160 crystals of
+- **True Nature** (off at first): leaves, petals and butterflies of more kinds, and
+  flakes with the shapes of 160 crystals of
   the kinds found in nature, from fernlike stars to plates, needles and capped
   columns. `tools/flakes.rs` grew and drew them.
 - **Falling snow**, **Snow on windows** and **Snow at the bottom of the screen**,
@@ -81,11 +82,13 @@ and notes, and decorations:
   send the elf out.
 - **Notes on baubles**: *New note…* in the menu hangs one at the top of the screen.
   Point at it to read, edit or finish it. Notes stay after a restart.
+- **Gust of wind**: hold Control (⌃) and swing the mouse left or right, and all
+  that has settled on that display blows away. Finished snowmen and the like stand.
 - **Tinsel on Control Center** while it is open.
 - **Bulbs for tags on the desktop** (off at first) covers the Finder's tag dots
   with bulbs. macOS asks whether Snow may control the Finder, which is the only one
   that knows where the icons are.
-- **🎄 Christmas it!** and **🎁 Gift wrap it!** in the Finder's context menu of a
+- **✨ Decorate it!** and **🎁 Gift wrap it!** in the Finder's context menu of a
   folder, under *Services*, wrap its icon in lights or in a ribbon, in the color of
   its tag. Choose the same again to take it off.
 - **Blinking lights on folders on the desktop**: once a folder there is wrapped,
@@ -103,6 +106,30 @@ and notes, and decorations:
 - **Screenshots go straight to the lights** turns off the system's own floating
   thumbnail while the app runs, and turns it back on when you quit. After a
   crash, start and quit the app once to get it back.
+
+### Seasons
+
+*Season* in the menu follows the date, or stays on the one you choose. Everything
+above works in all of them:
+
+| | Falls or flies | Settles | Crosses the sky | Sweeps | Three balls make |
+|---|---|---|---|---|---|
+| Winter, Dec to Feb | snow | snow | Santa | elf | a snowman |
+| Spring, Mar to May | cherry petals | petals | stork | bunny | a cherry tree |
+| Easter, from Palm Sunday to Easter Monday | cherry petals | petals and painted eggs | stork | bunny | a basket of eggs |
+| Summer, Jun to Aug | dandelions, butterflies, bubbles, fireflies | sand | gull, at night an owl | crab | a sand castle |
+| Autumn, Sep to Nov | leaves, rain | leaves | geese, at night a witch | hedgehog | a scarecrow |
+| Halloween, Oct 24 to Nov 1 | leaves, rain | leaves | witch | hedgehog | a jack-o'-lantern |
+
+- What falls in summer and autumn has a switch each, so they can be combined. Rain
+  is off at first.
+- Balls of petals, leaves or sand fall apart into **dunes** where they are let go
+  gently.
+- **The sun** in the top left corner in summer and autumn: click it to turn it into
+  the moon, which brings out what comes at night. By itself it is night from 20:00
+  to 6:00.
+- Easter is on the Orthodox date in countries such as Romania and Greece, and on the
+  Western date elsewhere. The months are those of the northern hemisphere.
 
 `tools/mac-app.sh` builds `target/Snow.app` for both Intel and Apple Silicon.
 

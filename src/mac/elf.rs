@@ -1,5 +1,5 @@
 //! The elf who waits in the bottom left corner, or in his gingerbread house
-//! there. Clicked, it offers to sweep the snow off the windows, the Dock or the
+//! there. In other seasons a bunny, a crab or a hedgehog. Clicked, it offers to sweep the snow off the windows, the Dock or the
 //! bottom of the screen. The windows of the house show how full the battery is.
 
 use std::collections::VecDeque;
@@ -13,6 +13,8 @@ use objc2_core_graphics::CGImage;
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{kCAFilterNearest, CALayer};
 
+use super::art;
+use super::season::{self, Season};
 use super::sky::{image, image_layer, overlay_window};
 use super::sleigh::in_layer;
 use super::{show, to_cocoa, with_app, without_animation, OVERLAY_LEVEL};
@@ -248,7 +250,13 @@ impl Elf {
     /// `display` is the id of the display it is on.
     pub fn new(mtm: MainThreadMarker, display: u32) -> Self {
         let (w, h) = raster::ELF_SIZE;
-        let pictures = [0, 1, 2].map(|step| image(w, h, &raster::elf_sprite(step)));
+        let pictures = [0, 1, 2].map(|step| {
+            let pixels = match season::current() {
+                Season::Winter => raster::elf_sprite(step),
+                season => art::sweeper(season, step),
+            };
+            image(w, h, &pixels)
+        });
         let window = overlay_window(mtm, OVERLAY_LEVEL);
         window.setIgnoresMouseEvents(false);
         let view = ElfView::new(mtm, display);
@@ -283,7 +291,8 @@ impl Elf {
             let picture: &AnyObject = match house {
                 Some(House { lit, smoke }) => {
                     let (w, h) = raster::HOUSE_SIZE;
-                    own = image(w, h, &raster::house_sprite(lit, smoke));
+                    let colors = art::house_colors(season::current());
+                    own = image(w, h, &raster::house_sprite(lit, smoke, colors));
                     own.as_ref()
                 }
                 None => self.pictures[0].as_ref(),
@@ -503,7 +512,7 @@ mod tests {
         assert_eq!(House::new(None).lit, 3);
         // Light changes the picture, each window by itself.
         let picture = |lit| {
-            raster::house_sprite(lit, false)
+            raster::house_sprite(lit, false, art::house_colors(Season::Winter))
                 .iter()
                 .map(|p| p.r as u32)
                 .sum()

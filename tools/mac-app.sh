@@ -37,7 +37,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
     <string>Snow asks the Finder where the icons on your desktop are, to turn their tags into bulbs.</string>
     <key>NSServices</key>
     <array><dict>
-        <key>NSMenuItem</key><dict><key>default</key><string>🎄 Christmas it!</string></dict>
+        <key>NSMenuItem</key><dict><key>default</key><string>✨ Decorate it!</string></dict>
         <key>NSMessage</key><string>christmasIt</string>
         <key>NSPortName</key><string>Snow</string>
         <key>NSRequiredContext</key><dict/>

@@ -1145,6 +1145,64 @@ impl SnowField {
         }
     }
 
+    /// Blow away all that has settled. Returns where the visible part of it was,
+    /// at most `most` places. Nothing gathers for a while.
+    #[cfg(target_os = "macos")]
+    pub fn blow(&mut self, most: usize) -> Vec<Vec2> {
+        const CALM_SECONDS: f32 = 15.0;
+        let mut places = Vec::new();
+        for (i, w) in self.windows.iter().enumerate() {
+            for (k, &h) in w.piles.iter().enumerate().filter(|p| *p.1 >= MIN_KNOCK_PX) {
+                let x = w.bucket_center_x(k);
+                if x >= 0.0 && x < self.width && self.top_visible(i, x) {
+                    places.push((x, w.rect.top as f32, h));
+                }
+            }
+        }
+        for (b, &h) in self.ground.iter().enumerate().filter(|p| *p.1 >= MIN_KNOCK_PX) {
+            let x = (b as f32 + 0.5) * BUCKET_PX;
+            if !self.covered_by_front(self.windows.len(), x, self.floor - 0.5) {
+                places.push((x, self.floor, h));
+            }
+        }
+        for w in &mut self.windows {
+            w.piles.fill(0.0);
+            w.elapsed = -CALM_SECONDS;
+        }
+        self.ground.fill(0.0);
+        self.ground_elapsed = -CALM_SECONDS;
+        self.rng.shuffle(&mut places);
+        // High piles give more.
+        let bits = places.iter().flat_map(|&(x, base, h)| {
+            let n = 1 + (h / 8.0) as usize;
+            (0..n).map(move |i| Vec2::new(x, base - h * (i as f32 + 0.5) / n as f32))
+        });
+        bits.take(most).collect()
+    }
+
+    /// Pour `snow`, an area in square pixels, onto a surface around `x`, as a
+    /// dune.
+    #[cfg(target_os = "macos")]
+    pub fn heap(&mut self, on: Option<u64>, x: f32, snow: f32) {
+        // How many times as wide as high.
+        const FLAT: f32 = 3.2;
+        let high = (snow / FLAT).sqrt();
+        let wide = high * FLAT;
+        let max = self.cfg.max_pile;
+        let (first, piles) = match (self.pile_index(on), on) {
+            (Some(i), _) => (self.windows[i].rect.left as f32, &mut self.windows[i].piles),
+            (None, None) => (0.0, &mut self.ground),
+            _ => return,
+        };
+        for (k, pile) in piles.iter_mut().enumerate() {
+            let away = (first + (k as f32 + 0.5) * BUCKET_PX - x) / wide;
+            if away.abs() < 1.0 {
+                let part = (away * std::f32::consts::FRAC_PI_2).cos().powi(2);
+                *pile = (*pile + high * part).min(max);
+            }
+        }
+    }
+
     /// Width, and height of the floor.
     #[cfg(target_os = "macos")]
     pub fn size(&self) -> (f32, f32) {

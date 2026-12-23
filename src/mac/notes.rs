@@ -18,10 +18,11 @@ use objc2_quartz_core::{kCATruncationEnd, CALayer, CATextLayer};
 
 use super::lights::BULB_COLORS;
 use super::prefs::{self, Feature};
+use super::season::{self, Season};
 use super::sky::{image, image_layer, overlay_window};
-use super::{show, to_cocoa, with_app, without_animation, OVERLAY_LEVEL};
+use super::{art, show, to_cocoa, with_app, without_animation, OVERLAY_LEVEL};
 use crate::geom::Rect;
-use crate::raster;
+use crate::raster::{self, Rgb};
 
 /// Most notes at once; more would not fit an old, small display.
 const MAX: usize = 8;
@@ -125,7 +126,7 @@ impl Notes {
         }
     }
 
-    fn draw(&self) {
+    pub fn draw(&self) {
         let Some(root) = self.view.layer() else {
             return;
         };
@@ -148,8 +149,23 @@ impl Notes {
                 thread.setFrame(rect(Rect::new(middle, 0, middle + 1, r.top.max(0) + 2)));
                 root.addSublayer(&thread);
                 let (bw, bh) = (BAUBLE.0 * 2, BAUBLE.1 * 2);
-                let sprite = raster::bauble_sprite(bw, bh, BULB_COLORS[note.color]);
-                let bauble = image_layer(&image(bw, bh, &sprite));
+                let (red, green, blue) = BULB_COLORS[note.color];
+                let (picture, r) = match season::current() {
+                    Season::Winter => {
+                        let sprite = raster::bauble_sprite(bw, bh, BULB_COLORS[note.color]);
+                        (image(bw, bh, &sprite), r)
+                    }
+                    season => {
+                        // Half of a charm is the glow around it.
+                        let side = BAUBLE.0 * 2;
+                        let color = Rgb(red as f32, green as f32, blue as f32);
+                        let sprite = art::charm_in(season, side * 2, color, false);
+                        let (left, top) = (middle - side / 2, r.bottom - BAUBLE.0 * 3 / 2);
+                        let r = Rect::new(left, top, left + side, top + side);
+                        (image(side * 2, side * 2, &sprite), r)
+                    }
+                };
+                let bauble = image_layer(&picture);
                 bauble.setFrame(rect(r));
                 root.addSublayer(&bauble);
             }
