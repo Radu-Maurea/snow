@@ -5,7 +5,7 @@ use objc2::rc::Retained;
 use objc2_core_foundation::{CFData, CFRetained, CGAffineTransform};
 use objc2_core_graphics::{CGColorRenderingIntent, CGDataProvider, CGImage};
 use objc2_foundation::{NSPoint, NSRect, NSSize};
-use objc2_quartz_core::CALayer;
+use objc2_quartz_core::{kCAFilterNearest, CALayer};
 
 use super::sky::{image, image_layer};
 use crate::geom::Vec2;
@@ -17,8 +17,8 @@ const FLIGHT_EVERY: f32 = 50.0;
 /// Points per second.
 const SPEED: f32 = 150.0;
 
-/// Size on screen, in points; the picture has twice as many pixels.
-const SIZE: (f32, f32) = (224.0, 77.0);
+/// Size on screen: two points for each pixel of the picture.
+const SIZE: (f32, f32) = (324.0, 124.0);
 
 /// Presents lost per hit, and how fast they fall (points per second squared).
 const PRESENTS: usize = 5;
@@ -125,6 +125,9 @@ impl Sleigh {
             return;
         };
         let layer = image_layer(picture);
+        // Pixel art: enlarge it without blurring.
+        // SAFETY: a constant exported by QuartzCore.
+        layer.setMagnificationFilter(unsafe { kCAFilterNearest });
         layer.setBounds(NSRect::new(
             NSPoint::ZERO,
             NSSize::new(SIZE.0 as f64, SIZE.1 as f64),

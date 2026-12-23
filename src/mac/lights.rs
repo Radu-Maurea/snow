@@ -727,10 +727,34 @@ mod tests {
 
     #[test]
     fn a_picture_file_becomes_a_small_card() {
-        let sleigh = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/sleigh.png");
-        let picture = thumbnail(&sleigh).expect("readable");
-        assert!(CGImage::height(Some(&picture)) >= CARD.1 as usize * 2 - 1);
-        assert!(CGImage::width(Some(&picture)) < 640);
+        // A black 1200x800 bitmap.
+        let mut bmp = b"BM".to_vec();
+        let pixels = 1200 * 800 * 3u32;
+        for n in [
+            54 + pixels,
+            0,
+            54,
+            40,
+            1200,
+            800,
+            1 | 24 << 16,
+            0,
+            pixels,
+            0,
+            0,
+            0,
+            0,
+        ] {
+            bmp.extend(n.to_le_bytes());
+        }
+        bmp.resize(bmp.len() + pixels as usize, 0);
+        let file = std::env::temp_dir().join(format!("snow-test-{}.bmp", std::process::id()));
+        std::fs::write(&file, bmp).unwrap();
+        let picture = thumbnail(&file);
+        std::fs::remove_file(&file).unwrap();
+        let picture = picture.expect("readable");
+        assert_eq!(CGImage::width(Some(&picture)), CARD.0 as usize * 2);
+        assert_eq!(CGImage::height(Some(&picture)), 197);
         assert!(thumbnail(Path::new("/nonexistent.png")).is_none());
     }
 }
