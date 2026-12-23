@@ -55,9 +55,13 @@ these:
   as on Low, in Low Power Mode not at all, and nothing moves while the display is
   off, the screen is locked or there was no input for 3 minutes.
 - **Amount of falling snow**: Low, Medium, High or Ultra, the same setting as in
-  the settings window. It also sets how often the snow moves, which is what
-  costs: 10 times a second on Low, 15 on Medium, 20 on High, 30 on Ultra. Snow
-  falls more slowly on the first two, so it does not look choppier.
+  the settings window.
+- **Smooth snowfall** (on at first): snow moves 30 times a second. How often it
+  moves is what costs, so on an old Mac switch this off: then it is 10 times on
+  Low, 15 on Medium, 20 on High and 30 on Ultra. Eco does the same on battery.
+- **True Winter** (off at first): the flakes have the shapes of 160 crystals of
+  the kinds found in nature, from fernlike stars to plates, needles and capped
+  columns. `tools/flakes.rs` grew and drew them.
 - **Falling snow**, **Snow on windows** and **Snow at the bottom of the screen**,
   each on its own. Without falling snow the app costs next to nothing.
 - **Snowballs**: hold Option (⌥) and drag through settled snow to roll a ball,

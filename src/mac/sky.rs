@@ -21,7 +21,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::CALayer;
 
 use super::prefs::Feature;
-use super::sleigh::{Santa, Sleigh};
+use super::sleigh::{decode_png, Santa, Sleigh};
 use crate::geom::{Rect, Vec2};
 use crate::raster::{self, Bgra};
 use crate::sim;
@@ -98,8 +98,9 @@ pub struct Sky {
     /// One layer per loose flake, reused.
     loose: Vec<Retained<CALayer>>,
     flake: CFRetained<CGImage>,
-    /// Size, density and speed `sheets` were made for.
-    made_for: (NSSize, usize, f32),
+    /// Size, density, speed and pixels per point `sheets` were made for; 0 pixels
+    /// mean plain round flakes.
+    made_for: (NSSize, usize, f32, i32),
     sleigh: Sleigh,
     /// How visible the snowfall is, 0 to 1.
     snowfall: f32,
@@ -127,7 +128,7 @@ impl Sky {
                 FLAKE_SIZE,
                 &raster::flake_sheet(FLAKE_SIZE, FLAKE_SIZE, 1, 2.0),
             ),
-            made_for: (NSSize::ZERO, 0, 0.0),
+            made_for: (NSSize::ZERO, 0, 0.0, 0),
             sleigh: Sleigh::new(),
             snowfall: 0.0,
             begun: 0.0,
@@ -144,11 +145,21 @@ impl Sky {
         } else {
             0
         };
-        let sheets = sheet_count(density);
-        if self.made_for == (frame.size, density, cfg.fall_speed) {
+        // Round flakes are too soft to gain from more pixels.
+        let fine = match Feature::TrueWinter.enabled() {
+            true => self.window.backingScaleFactor() as i32,
+            false => 0,
+        };
+        let sheets = match sheet_count(density) {
+            // These sheets take four times the memory on Retina displays.
+            n if fine > 0 => n.min(3),
+            n => n,
+        };
+        if self.made_for == (frame.size, density, cfg.fall_speed, fine) {
             return;
         }
-        self.made_for = (frame.size, density, cfg.fall_speed);
+        self.made_for = (frame.size, density, cfg.fall_speed, fine);
+        let shapes = (fine > 0).then(crystals).flatten();
         for old in self.sheets.drain(..) {
             old.clip.removeFromSuperlayer();
         }
@@ -160,11 +171,24 @@ impl Sky {
         for i in 0..sheets {
             // Radius 1.2 to 3.2; larger flakes are nearer and fall faster.
             let radius = 1.2 + 2.0 * i as f64 / (sheets - 1) as f64;
-            let picture = image(
-                TILE.0,
-                TILE.1,
-                &raster::flake_sheet(TILE.0, TILE.1, count, radius as f32),
-            );
+            let radius = radius as f32;
+            let picture = match &shapes {
+                Some(shapes) => {
+                    let (w, h) = (TILE.0 * fine, TILE.1 * fine);
+                    // Larger than round flakes, to be recognized, so fewer.
+                    let size = radius * 3.0 * fine as f32;
+                    image(
+                        w,
+                        h,
+                        &raster::crystal_sheet(w, h, count.div_ceil(2), size, shapes),
+                    )
+                }
+                None => image(
+                    TILE.0,
+                    TILE.1,
+                    &raster::flake_sheet(TILE.0, TILE.1, count, radius),
+                ),
+            };
             let layer = CALayer::new();
             // One tile more than fits each way, to scroll by up to a tile.
             for col in 0..=(w / tile_w).ceil() as i32 {
@@ -184,7 +208,7 @@ impl Sky {
             self.sheets.push(Sheet {
                 clip,
                 layer,
-                speed: cfg.fall_speed as f64 * (0.75 + radius / 4.0),
+                speed: cfg.fall_speed as f64 * (0.75 + radius as f64 / 4.0),
                 phase: i as f64 * 2.4,
             });
         }
@@ -277,6 +301,23 @@ impl Sky {
     }
 }
 
+/// The opacity of the crystals that `tools/flakes.rs` drew, row by row.
+fn crystals() -> Option<Vec<u8>> {
+    let picture = decode_png(include_bytes!("../../assets/flakes.png"))?;
+    let bytes = CGDataProvider::data(CGImage::data_provider(Some(&picture)).as_deref())?;
+    let stride = CGImage::bytes_per_row(Some(&picture));
+    let (w, h) = (
+        raster::CRYSTALS.0 * raster::CRYSTAL,
+        raster::CRYSTALS.1 * raster::CRYSTAL,
+    );
+    let rows = bytes.to_vec();
+    let rows: Vec<u8> = rows
+        .chunks(stride)
+        .flat_map(|row| row.iter().take(w).copied())
+        .collect();
+    (rows.len() == w * h).then_some(rows)
+}
+
 impl Drop for Sky {
     fn drop(&mut self) {
         self.window.close();
@@ -320,4 +361,28 @@ pub fn image(width: i32, height: i32, pixels: &[Bgra]) -> CFRetained<CGImage> {
         )
     }
     .expect("valid sprite description")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_crystal_is_there_and_differs() {
+        let shapes = crystals().expect("a gray picture of the right size");
+        let side = raster::CRYSTAL;
+        let across = raster::CRYSTALS.0 * side;
+        let cells: std::collections::BTreeSet<Vec<u8>> = (0..raster::CRYSTALS.0
+            * raster::CRYSTALS.1)
+            .map(|i| {
+                let at = i / raster::CRYSTALS.0 * side * across + i % raster::CRYSTALS.0 * side;
+                let rows = (0..side).flat_map(|y| &shapes[at + y * across..][..side]);
+                rows.copied().collect()
+            })
+            .collect();
+        assert_eq!(cells.len(), 160);
+        assert!(cells.iter().all(|c| c.iter().any(|&a| a > 128)));
+        let sheet = raster::crystal_sheet(200, 100, 30, 9.0, &shapes);
+        assert!(sheet.iter().any(|p| p.a > 128) && sheet.iter().any(|p| p.a == 0));
+    }
 }

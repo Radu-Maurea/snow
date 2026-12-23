@@ -244,7 +244,7 @@ pub fn in_layer(p: Vec2, height: f32) -> NSPoint {
     NSPoint::new(p.x as f64, (height - p.y) as f64)
 }
 
-fn decode_png(bytes: &[u8]) -> Option<CFRetained<CGImage>> {
+pub fn decode_png(bytes: &[u8]) -> Option<CFRetained<CGImage>> {
     let provider = CGDataProvider::with_cf_data(Some(&CFData::from_bytes(bytes)));
     // SAFETY: a null decode array means the default.
     unsafe {

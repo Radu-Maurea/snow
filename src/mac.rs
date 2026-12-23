@@ -95,9 +95,10 @@ const AMOUNTS: [(Intensity, &str); 4] = [
 
 /// Time between frames of falling snow, and while the sleigh flies, which is
 /// faster. Whole numbers of 60 Hz refreshes. The window server's work is
-/// proportional to the rate, and snow is slow.
-fn frame_intervals(intensity: Intensity) -> (Duration, Duration) {
+/// proportional to the rate, so without `smooth` less snow also moves less often.
+fn frame_intervals(intensity: Intensity, smooth: bool) -> (Duration, Duration) {
     let (snow, sleigh) = match intensity {
+        _ if smooth => (33, 33),
         Intensity::Low => (100, 50),
         Intensity::Medium => (66, 33),
         Intensity::High => (50, 33),
@@ -518,6 +519,7 @@ struct App {
     snowing: bool,
     /// Eco mode is on.
     eco: bool,
+    smooth: bool,
     spells: Spells,
     power: Power,
     /// Nobody can be looking, so nothing moves. Only in Eco mode.
@@ -738,6 +740,7 @@ impl App {
             amount_items,
             snowing: true,
             eco: false,
+            smooth: true,
             spells: Spells::default(),
             power: Power::default(),
             away: false,
@@ -806,6 +809,7 @@ impl App {
             item.setState(state(self.settings.intensity == amount.0));
         }
         self.eco = Feature::Eco.enabled();
+        self.smooth = Feature::SmoothSnow.enabled();
         // Show the result of a change at once.
         self.spells = Spells::default();
         let cfg = self.sim_config();
@@ -959,7 +963,9 @@ impl App {
         let still = !self.overlays.iter().any(|o| {
             o.visible && (o.sky_shows && !o.sky.still() || o.snowballs.active() || o.elf_works())
         });
-        let (snow_interval, sleigh_interval) = frame_intervals(self.intensity());
+        let saving = self.eco && self.power != Power::Plugged;
+        let (snow_interval, sleigh_interval) =
+            frame_intervals(self.intensity(), self.smooth && !saving);
         // Most presses select or scroll: only a window that moves needs its snow
         // to keep up.
         let dragging = pressed && self.last_dragged.is_some_and(|t| now - t < RESCAN_INTERVAL);

@@ -22,6 +22,10 @@ const WE_HID_THUMBNAIL: &str = "hidSystemThumbnail";
 pub enum Feature {
     Eco,
     FallingSnow,
+    /// Snow moves 30 times a second, however much of it there is.
+    SmoothSnow,
+    /// Falling snow in the shapes of real crystals.
+    TrueWinter,
     SnowOnWindows,
     /// Snow that falls off one window gathers on the next.
     SnowPilesUp,
@@ -42,9 +46,11 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 14] = [
+    pub const ALL: [Feature; 16] = [
         Feature::Eco,
         Feature::FallingSnow,
+        Feature::SmoothSnow,
+        Feature::TrueWinter,
         Feature::SnowOnWindows,
         Feature::SnowPilesUp,
         Feature::SnowOnDock,
@@ -63,6 +69,8 @@ impl Feature {
         match self {
             Feature::Eco => "Eco: snow and Santa come by every 2 minutes",
             Feature::FallingSnow => "Falling snow",
+            Feature::SmoothSnow => "Smooth snowfall (switch off on old Macs)",
+            Feature::TrueWinter => "True Winter: 160 real snowflake shapes",
             Feature::SnowOnWindows => "Snow on windows",
             Feature::SnowPilesUp => "Snow from one window piles up on another",
             Feature::SnowOnDock => "Snow on the Dock",
@@ -82,6 +90,8 @@ impl Feature {
         match self {
             Feature::Eco => "eco",
             Feature::FallingSnow => "fallingSnow",
+            Feature::SmoothSnow => "smoothSnow",
+            Feature::TrueWinter => "trueWinter",
             Feature::SnowOnWindows => "snowOnWindows",
             Feature::SnowPilesUp => "snowPilesUp",
             Feature::SnowOnDock => "snowOnDock",
@@ -99,7 +109,8 @@ impl Feature {
 
     pub fn enabled(self) -> bool {
         // The bulbs need access to the Finder, so the user has to ask for them.
-        read_bool(OWN, self.key()).unwrap_or(self != Feature::TagBulbs)
+        let at_first = !matches!(self, Feature::TagBulbs | Feature::TrueWinter);
+        read_bool(OWN, self.key()).unwrap_or(at_first)
     }
 
     pub fn set_enabled(self, on: bool) {

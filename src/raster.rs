@@ -375,6 +375,70 @@ pub fn flake_sheet(width: i32, height: i32, count: usize, radius: f32) -> Vec<Bg
     buf
 }
 
+/// How many crystals the picture of them has across and down.
+#[cfg(target_os = "macos")]
+pub const CRYSTALS: (usize, usize) = (16, 10);
+
+/// The width and height of each, in pixels.
+#[cfg(target_os = "macos")]
+pub const CRYSTAL: usize = 48;
+
+/// As [`flake_sheet`], with crystals picked and turned at random. `shapes` is the
+/// opacity of [`CRYSTALS`].
+#[cfg(target_os = "macos")]
+pub fn crystal_sheet(
+    width: i32,
+    height: i32,
+    count: usize,
+    radius: f32,
+    shapes: &[u8],
+) -> Vec<Bgra> {
+    /// Samples per pixel each way, as the crystals get smaller.
+    const FINE: i32 = 3;
+    let mut buf = vec![
+        Bgra {
+            b: 0,
+            g: 0,
+            r: 0,
+            a: 0
+        };
+        (width * height) as usize
+    ];
+    let mut rng = fastrand::Rng::new();
+    let margin = radius * 1.2 + 1.0;
+    for _ in 0..count {
+        let cx = margin + rng.f32() * (width as f32 - 2.0 * margin);
+        let cy = margin + rng.f32() * (height as f32 - 2.0 * margin);
+        let r = radius * (0.8 + rng.f32() * 0.4);
+        let (sin, cos) = (rng.f32() * std::f32::consts::TAU).sin_cos();
+        let (col, row) = (rng.usize(..CRYSTALS.0), rng.usize(..CRYSTALS.1));
+        let opacity = |x: f32, y: f32| {
+            let half = CRYSTAL as f32 / 2.0;
+            let (u, v) = ((x * cos + y * sin) / r, (y * cos - x * sin) / r);
+            if u.abs().max(v.abs()) >= 1.0 {
+                return 0.0;
+            }
+            let (px, py) = ((u * half + half) as usize, (v * half + half) as usize);
+            let line = (row * CRYSTAL + py) * CRYSTALS.0 * CRYSTAL;
+            shapes[line + col * CRYSTAL + px] as f32 / 255.0
+        };
+        // The corners of a turned square reach out, but the crystals are round.
+        for y in (cy - r) as i32..=(cy + r) as i32 {
+            for x in (cx - r) as i32..=(cx + r) as i32 {
+                let sum: f32 = (0..FINE * FINE)
+                    .map(|i| {
+                        let at = |p: i32, i: i32| p as f32 + (i as f32 + 0.5) / FINE as f32;
+                        opacity(at(x, i % FINE) - cx, at(y, i / FINE) - cy)
+                    })
+                    .sum();
+                let a = sum / (FINE * FINE) as f32;
+                blend(&mut buf, width, height, &[], x, y, SNOW_WHITE, a);
+            }
+        }
+    }
+    buf
+}
+
 /// A `width * height` image, each pixel as `color_at` its center says: a colour
 /// and its opacity, or nothing.
 #[cfg(target_os = "macos")]
