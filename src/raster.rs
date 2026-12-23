@@ -718,6 +718,107 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// Size of [`elf_sprite`].
+#[cfg(target_os = "macos")]
+pub const ELF_SIZE: (i32, i32) = (24, 26);
+
+/// A pixel-art elf with a broom, facing right: standing (0) or walking (1, 2).
+#[cfg(target_os = "macos")]
+pub fn elf_sprite(step: usize) -> Vec<Bgra> {
+    const BODY: [&str; 21] = [
+        "....KKK........",
+        "...KYYYK.......",
+        "...KYYYKK......",
+        "....KKGGGK.....",
+        "....KGGGGGK....",
+        "...KGGGGGGGK...",
+        "...KGGGGGGGGK..",
+        "..KRRRRRRRRRRK.",
+        "..KRRRRRRRRRRK.",
+        "..KSSSSSSSSSSK.",
+        "KKKSSSSKSSKSSK.",
+        "KSSSSSSKSSKSSK.",
+        ".KKSPPSSSSPSSK.",
+        "...KSSSKKKSSK..",
+        "....KKSSSSKK...",
+        "...KGGGGGGGK...",
+        "..KGGGGGGGGGSK.",
+        "..KGRGGGGGGGSK.",
+        "..KBBBBYBBBK...",
+        "..KGGGGGGGGK...",
+        "...KGGGGGGK....",
+    ];
+    const LEGS: [[&str; 5]; 3] = [
+        ["...KRWKKRWK....", "...KWRK.KWRK...", "...KRWK.KRWK...", "..KGGGK.KGGGK..", "..KKKKK.KKKKK.."],
+        ["...KRWKKRWK....", "..KWRK..KWRK...", ".KRWK....KRWK..", "KGGGK....KGGGK.", "KKKKK....KKKKK."],
+        ["....KRWRWK.....", "....KWRWRK.....", "....KRWRWK.....", "....KGGGGGK....", "....KKKKKKK...."],
+    ];
+    // The broom is nearer to the feet in every other step.
+    let swing = if step == 1 { 1 } else { 0 };
+    let (w, h) = ELF_SIZE;
+    paint(w, h, |x, y| {
+        let (x, y) = (x as i32, y as usize);
+        let row = BODY.get(y).unwrap_or_else(|| &LEGS[step][y - BODY.len()]);
+        let body = row.as_bytes().get(x as usize).copied().unwrap_or(b'.');
+        let handle = 13 + (y as i32 - 12) / 2 + swing * (y as i32 - 12) / 8;
+        let bristles = (y as i32 - 20) / 2;
+        let broom = match y {
+            12..=20 if x == handle => b'B',
+            21.. if (x - handle).abs() <= bristles => b'T',
+            _ => b'.',
+        };
+        let rgb = match if body == b'.' { broom } else { body } {
+            b'K' => Rgb(34.0, 32.0, 44.0),
+            b'G' => Rgb(38.0, 146.0, 78.0),
+            b'R' => Rgb(214.0, 48.0, 49.0),
+            b'W' => Rgb(255.0, 255.0, 255.0),
+            b'S' => Rgb(255.0, 214.0, 172.0),
+            b'P' => Rgb(246.0, 150.0, 140.0),
+            b'Y' => Rgb(255.0, 204.0, 64.0),
+            b'B' => Rgb(126.0, 78.0, 44.0),
+            b'T' => Rgb(226.0, 184.0, 92.0),
+            _ => return None,
+        };
+        Some((rgb, 1.0))
+    })
+}
+
+/// What makes the top ball of a snowman a head: eyes, a carrot, a smile and a
+/// scarf. The ball is in the middle and a third as wide as the image.
+#[cfg(target_os = "macos")]
+pub fn snowman_face_sprite(size: i32) -> Vec<Bgra> {
+    let (c, r) = (size as f32 / 2.0, size as f32 / 6.0);
+    // Opacity `inside` pixels from an edge.
+    let soft = move |inside: f32| (inside * r + 0.5).clamp(0.0, 1.0);
+    paint(size, size, |x, y| {
+        let (u, v) = ((x - c) / r, (y - c) / r);
+        let dot = |du: f32, dv: f32, size: f32| soft(size - (u - du).hypot(v - dv));
+        let eyes = dot(-0.34, -0.28, 0.13).max(dot(0.34, -0.28, 0.13));
+        let smile = [(-0.4, 0.38), (-0.21, 0.5), (0.0, 0.54), (0.21, 0.5), (0.4, 0.38)]
+            .iter()
+            .fold(0.0, |a: f32, &(du, dv)| a.max(dot(du, dv, 0.07)));
+        let along = (u / 0.95).clamp(0.0, 1.0);
+        let carrot = soft(0.15 * (1.0 - along) - (v - 0.06 - 0.12 * along).abs())
+            * if (0.0..0.95).contains(&u) { 1.0 } else { 0.0 };
+        let sag = 0.88 + 0.16 * (1.0 - u * u);
+        let around = soft(0.17 - (v - sag).abs()) * soft(0.92 - u.abs());
+        let tail = soft(0.15 - (u + 0.5).abs()) * soft(0.32 - (v - 1.3).abs());
+        let coal = Rgb(38.0, 38.0, 46.0);
+        if carrot > 0.0 {
+            Some((Rgb(244.0, 130.0, 40.0), carrot))
+        } else if eyes.max(smile) > 0.0 {
+            Some((coal, eyes.max(smile)))
+        } else if around.max(tail) > 0.0 {
+            let stripe = ((u - v) * 3.2).rem_euclid(2.0) < 0.6;
+            let red = Rgb(206.0, 40.0, 52.0);
+            let color = if stripe { Rgb(250.0, 240.0, 236.0) } else { red };
+            Some((color, around.max(tail)))
+        } else {
+            None
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

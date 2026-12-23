@@ -21,8 +21,10 @@ pub enum Feature {
     Eco,
     FallingSnow,
     SnowOnWindows,
+    SnowOnDock,
     SnowAtBottom,
     Snowballs,
+    Elf,
     Sleigh,
     Lights,
     /// Screenshots go straight to the lights, without the system's thumbnail.
@@ -30,12 +32,14 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 8] = [
+    pub const ALL: [Feature; 10] = [
         Feature::Eco,
         Feature::FallingSnow,
         Feature::SnowOnWindows,
+        Feature::SnowOnDock,
         Feature::SnowAtBottom,
         Feature::Snowballs,
+        Feature::Elf,
         Feature::Sleigh,
         Feature::Lights,
         Feature::DirectScreenshots,
@@ -46,8 +50,10 @@ impl Feature {
             Feature::Eco => "Eco: snow and Santa come by every 2 minutes",
             Feature::FallingSnow => "Falling snow",
             Feature::SnowOnWindows => "Snow on windows",
+            Feature::SnowOnDock => "Snow on the Dock",
+            Feature::Elf => "Elf in the corner (click it to sweep snow)",
             Feature::SnowAtBottom => "Snow at the bottom of the screen",
-            Feature::Snowballs => "Snowballs (hold ⌥ and drag snow)",
+            Feature::Snowballs => "Snowballs and snowmen (hold ⌥ and drag snow)",
             Feature::Sleigh => "Santa's sleigh",
             Feature::Lights => "Screenshot lights",
             Feature::DirectScreenshots => "Screenshots go straight to the lights",
@@ -59,6 +65,8 @@ impl Feature {
             Feature::Eco => "eco",
             Feature::FallingSnow => "fallingSnow",
             Feature::SnowOnWindows => "snowOnWindows",
+            Feature::SnowOnDock => "snowOnDock",
+            Feature::Elf => "elf",
             Feature::SnowAtBottom => "snowAtBottom",
             Feature::Snowballs => "snowballs",
             Feature::Sleigh => "sleigh",

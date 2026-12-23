@@ -14,8 +14,9 @@
 //!   only while a window is dragged, a few ticks per second while nothing moves,
 //!   and none while everything is off. See also [`eco`].
 //! * **The Dock is not the floor.** The overlay sits above app windows but below
-//!   the Dock and menu bar. Snow lands on the bottom edge of the screen, behind
-//!   the Dock (which spans only part of the width, unlike the taskbar).
+//!   the Dock and menu bar. The Dock spans only part of the width, unlike the
+//!   taskbar, so to the snow it is one more window, in front of a floor at the
+//!   bottom edge of the screen.
 //! * **Coordinates** are points with a top-left origin on the primary display,
 //!   as `CGWindowList` reports them. AppKit's bottom-left ones are flipped by
 //!   [`from_cocoa`].
@@ -24,7 +25,9 @@
 //! are readable without Screen Recording or Accessibility access. The lights
 //! ([`lights`]) read the screenshot folder; macOS may ask about that once.
 
+mod dock;
 mod eco;
+mod elf;
 mod lights;
 mod prefs;
 mod sky;
@@ -63,6 +66,7 @@ use crate::settings_window::{self, PreviewMonitor};
 use crate::sim::{self, Renderable, SnowField, Window};
 use crate::SettingsWindow;
 use eco::{Power, Spells};
+use elf::Elf;
 use lights::Lights;
 use prefs::Feature;
 use sky::Sky;
@@ -217,6 +221,7 @@ struct Overlay {
     sky_shows: bool,
     field: SnowField,
     snowballs: Snowballs,
+    elf: Option<Elf>,
     /// Whether clicks on this display come to us instead of the windows below.
     captures_mouse: bool,
     visible: bool,
@@ -241,6 +246,7 @@ impl Overlay {
             sky_shows: true,
             field: SnowField::new(w as f32, h as f32, cfg),
             snowballs: Snowballs::default(),
+            elf: None,
             captures_mouse: false,
             visible: false,
         };
@@ -272,6 +278,25 @@ impl Overlay {
         self.visible = visible;
         show(&self.window, visible);
         show(&self.sky.window, visible && self.sky_shows);
+        if let Some(elf) = &mut self.elf {
+            elf.set_visible(visible);
+        }
+    }
+
+    /// Have the elf in the corner, or not.
+    fn keep_elf(&mut self, mtm: MainThreadMarker, keep: bool, primary_height: f64) {
+        if keep != self.elf.is_some() {
+            self.elf = keep.then(|| Elf::new(mtm, self.monitor.id));
+        }
+        if let Some(elf) = &mut self.elf {
+            elf.place(self.monitor.bounds, primary_height);
+            elf.set_visible(self.visible);
+        }
+    }
+
+    /// Whether the elf is out sweeping.
+    fn elf_works(&self) -> bool {
+        self.elf.as_ref().is_some_and(Elf::working)
     }
 
     /// Fit the sky to the part of it that `windows` leave open.
@@ -330,6 +355,12 @@ impl Overlay {
                     |p| self.sky.hit_sleigh(p),
                     dt,
                 );
+                if let Some(elf) = &mut self.elf {
+                    elf.advance(&root, b.height() as f32, &windows, &mut self.field, dt);
+                    if let Some((on, left, right)) = elf.sweeps() {
+                        self.snowballs.topple(&root, on, left, right);
+                    }
+                }
             }
         });
         let capture = self.snowballs.wants_mouse(&mouse, &self.field);
@@ -462,6 +493,8 @@ struct App {
     overlays: Vec<Overlay>,
     /// All application windows, frontmost first, in global points.
     windows: Vec<Window>,
+    /// The Dock, if snow is to lie on it.
+    dock: Option<Window>,
     cursor: (f32, f32),
     timer: slint::Timer,
     last_tick: Instant,
@@ -643,6 +676,7 @@ impl App {
             monitors: Vec::new(),
             overlays: Vec::new(),
             windows: Vec::new(),
+            dock: None,
             cursor: (0.0, 0.0),
             timer: slint::Timer::default(),
             last_tick: Instant::now(),
@@ -720,6 +754,7 @@ impl App {
             overlay.field.set_config(cfg);
             let frame = to_cocoa(overlay.monitor.bounds, primary_height);
             overlay.sky.place(frame, &cfg);
+            overlay.keep_elf(self.mtm, Feature::Elf.enabled(), primary_height);
         }
         prefs::hide_system_thumbnail(lights && Feature::DirectScreenshots.enabled());
         let low_power = self.eco && self.power == Power::LowPowerMode;
@@ -793,6 +828,9 @@ impl App {
                 self.last_dragged = Some(now);
             }
             self.windows = windows;
+            if rescan {
+                self.dock = self.find_dock();
+            }
             for overlay in &mut self.overlays {
                 overlay.trim_sky(&self.windows);
             }
@@ -834,10 +872,11 @@ impl App {
             santa,
             snowfall,
         };
+        let on_screen: Vec<Window> = self.dock.iter().chain(&self.windows).copied().collect();
         for (overlay, hide) in self.overlays.iter_mut().zip(hidden) {
             let hide = hide || !self.snowing;
             if !hide {
-                overlay.advance(&self.windows, &path, input, dt);
+                overlay.advance(&on_screen, &path, input, dt);
             }
             overlay.set_visible(!hide);
         }
@@ -851,10 +890,9 @@ impl App {
         }
         let lights_busy = self.lights.as_ref().is_some_and(Lights::busy);
 
-        let still = !self
-            .overlays
-            .iter()
-            .any(|o| o.visible && (o.sky_shows && !o.sky.still() || o.snowballs.active()));
+        let still = !self.overlays.iter().any(|o| {
+            o.visible && (o.sky_shows && !o.sky.still() || o.snowballs.active() || o.elf_works())
+        });
         let (snow_interval, sleigh_interval) = frame_intervals(self.intensity());
         // Most presses select or scroll: only a window that moves needs its snow
         // to keep up.
@@ -873,13 +911,40 @@ impl App {
         } else if self
             .overlays
             .iter()
-            .any(|o| o.visible && o.sky_shows && o.sky.sleigh_flies())
+            .any(|o| o.visible && (o.sky_shows && o.sky.sleigh_flies() || o.elf_works()))
         {
             sleigh_interval
         } else {
             snow_interval
         };
         self.set_interval(interval);
+    }
+
+    /// Send the elf on a display to work.
+    fn send_elf(&mut self, display: u32, job: elf::Job) {
+        for overlay in &mut self.overlays {
+            if let (true, Some(elf)) = (overlay.monitor.id == display, &mut overlay.elf) {
+                elf.send(job);
+            }
+        }
+    }
+
+    /// The Dock as a window, unless it is hidden or at the side.
+    fn find_dock(&self) -> Option<Window> {
+        if !Feature::SnowOnDock.enabled() {
+            return None;
+        }
+        let rect = dock::bounds()?;
+        let shown = |m: &Monitor| {
+            intersects(m.bounds, rect)
+                && m.work_area.bottom < m.bounds.bottom
+                && rect.top >= m.work_area.bottom - 2
+        };
+        let id = sim::DOCK;
+        self.monitors
+            .iter()
+            .any(shown)
+            .then_some(Window { id, rect })
     }
 
     fn set_interval(&self, interval: Duration) {
@@ -927,7 +992,7 @@ impl App {
         let mut previous = std::mem::take(&mut self.overlays);
         for index in displays.selected_indices(self.monitors.len()) {
             let monitor = self.monitors[index];
-            let overlay = match previous.iter().position(|o| o.monitor.id == monitor.id) {
+            let mut overlay = match previous.iter().position(|o| o.monitor.id == monitor.id) {
                 Some(i) => {
                     let mut overlay = previous.swap_remove(i);
                     if overlay.monitor != monitor {
@@ -937,6 +1002,7 @@ impl App {
                 }
                 None => Overlay::new(self.mtm, monitor, primary_height, cfg),
             };
+            overlay.keep_elf(self.mtm, Feature::Elf.enabled(), primary_height);
             self.overlays.push(overlay);
         }
     }

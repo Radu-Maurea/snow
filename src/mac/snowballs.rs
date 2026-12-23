@@ -1,5 +1,6 @@
 //! Snowballs: hold Option and drag through settled snow to roll one, let go to
-//! throw it. It bursts where it lands and leaves a splat on a window.
+//! throw it. It bursts where it lands and leaves a splat on a window. A big one
+//! that is let go gently stays where it lands, and three make a snowman.
 
 use objc2::rc::Retained;
 use objc2_core_foundation::CFRetained;
@@ -39,6 +40,17 @@ const CRUMB_SECONDS: f32 = 0.7;
 /// Splats at once; the oldest go first.
 const MAX_SPLATS: usize = 12;
 
+/// A ball let go slower than this, in points per second, and at least this big
+/// is for a snowman.
+const GENTLE_SPEED: f32 = 260.0;
+const SNOWMAN_RADIUS: f32 = 9.0;
+
+/// How far from the middle of a snowman the next ball may be let go.
+const STACK_REACH: f32 = 16.0;
+
+/// Snowmen at once; the oldest falls apart.
+const MAX_SNOWMEN: usize = 8;
+
 const SPRITE: i32 = 96;
 
 /// The mouse during one tick, in local top-left points.
@@ -57,6 +69,8 @@ struct Ball {
     /// Area of the snow in it, in square points.
     snow: f32,
     airborne: f32,
+    /// It was let go gently.
+    gentle: bool,
 }
 
 impl Ball {
@@ -78,6 +92,47 @@ fn radius_for(snow: f32) -> f32 {
     (snow * 0.3 / std::f32::consts::PI)
         .sqrt()
         .clamp(MIN_RADIUS, MAX_RADIUS)
+}
+
+/// Balls on top of each other, a finished snowman if there are three.
+struct Snowman {
+    /// The window it stands on, or the floor.
+    on: Option<u64>,
+    /// Its middle, from the left edge of that window or of the screen.
+    offset: f32,
+    /// From the bottom up.
+    balls: Vec<(Retained<CALayer>, f32)>,
+    face: Option<Retained<CALayer>>,
+    /// Where it stood last.
+    foot: Vec2,
+}
+
+impl Snowman {
+    /// Heights of the balls' centers above the foot, and of the top.
+    fn heights(&self) -> (Vec<f32>, f32) {
+        let mut top = 0.0;
+        let centers = self
+            .balls
+            .iter()
+            .map(|&(_, r)| {
+                // Pressed into the one below.
+                let center = f32::max(top - r * 0.25, 0.0) + r * 0.85;
+                top = center + r;
+                center
+            })
+            .collect();
+        (centers, top)
+    }
+
+    fn contains(&self, p: Vec2) -> bool {
+        let widest = self.balls.iter().map(|b| b.1).fold(0.0, f32::max);
+        let above = self.foot.y - p.y;
+        (p.x - self.foot.x).abs() <= widest && above >= 0.0 && above <= self.heights().1
+    }
+
+    fn layers(&self) -> impl Iterator<Item = &Retained<CALayer>> {
+        self.balls.iter().map(|b| &b.0).chain(&self.face)
+    }
 }
 
 struct Splat {
@@ -103,6 +158,7 @@ pub struct Snowballs {
     flying: Vec<Ball>,
     crumbs: Vec<Crumb>,
     splats: Vec<Splat>,
+    snowmen: Vec<Snowman>,
     ball: Option<CFRetained<CGImage>>,
     splat: Option<CFRetained<CGImage>>,
 }
@@ -159,6 +215,7 @@ impl Snowballs {
                     vel: Vec2::new(0.0, 0.0),
                     snow: 0.0,
                     airborne: 0.0,
+                    gentle: false,
                 });
             }
         }
@@ -181,6 +238,7 @@ impl Snowballs {
                 let speed = ball.vel.x.hypot(ball.vel.y);
                 let limit = (MAX_SPEED / speed.max(1.0)).min(1.0);
                 ball.vel = Vec2::new(ball.vel.x * limit, ball.vel.y * limit);
+                ball.gentle = speed < GENTLE_SPEED && ball.radius() >= SNOWMAN_RADIUS;
                 self.flying.push(ball);
             }
         }
@@ -191,7 +249,21 @@ impl Snowballs {
             ball.vel.y += GRAVITY * dt;
             ball.pos.x += ball.vel.x * dt;
             ball.pos.y += ball.vel.y * dt;
+            if ball.gentle {
+                let from_y = ball.pos.y - ball.vel.y * dt;
+                if let Some(ball) = self.stack(root, ball, from_y, windows, floor) {
+                    ball.show(height);
+                    self.flying.push(ball);
+                }
+                continue;
+            }
             let p = ball.pos;
+            if let Some(i) = self.snowmen.iter().position(|s| s.contains(p)) {
+                let snowman = self.snowmen.remove(i);
+                self.fall_apart(root, &snowman);
+                ball.layer.removeFromSuperlayer();
+                continue;
+            }
             let window = windows
                 .iter()
                 .find(|w| w.rect.contains(p.x, p.y))
@@ -216,6 +288,8 @@ impl Snowballs {
                 self.leave_splat(root, w, p, ball.radius());
             }
         }
+
+        self.stand(root, height, windows, floor);
 
         self.crumbs.retain_mut(|c| {
             c.age += dt;
@@ -250,6 +324,131 @@ impl Snowballs {
             }
             keep
         });
+    }
+
+    /// Let a gently dropped ball, which fell from `from_y`, come to rest on a
+    /// snowman, a window or the floor. Returns it if it is still falling.
+    fn stack(
+        &mut self,
+        root: &CALayer,
+        ball: Ball,
+        from_y: f32,
+        windows: &[Window],
+        floor: f32,
+    ) -> Option<Ball> {
+        let (p, r) = (ball.pos, ball.radius());
+        let unfinished = self.snowmen.iter_mut().find(|s| {
+            s.balls.len() < 3
+                && (s.foot.x - p.x).abs() <= STACK_REACH
+                && (0.0..=r).contains(&(p.y + r - (s.foot.y - s.heights().1)))
+        });
+        if let Some(snowman) = unfinished {
+            snowman.balls.push((ball.layer, r));
+            if snowman.balls.len() == 3 {
+                let picture = image(
+                    SPRITE * 2,
+                    SPRITE * 2,
+                    &raster::snowman_face_sprite(SPRITE * 2),
+                );
+                let face = image_layer(&picture);
+                let side = r as f64 * 6.0;
+                face.setBounds(NSRect::new(NSPoint::ZERO, NSSize::new(side, side)));
+                root.addSublayer(&face);
+                snowman.face = Some(face);
+            }
+            return None;
+        }
+        // Let go at a snowy edge, its middle can already be a little below it.
+        let window = windows.iter().enumerate().find(|(i, w)| {
+            let top = w.rect.top as f32;
+            from_y <= top + r
+                && p.y + r >= top
+                && (w.rect.left as f32..w.rect.right as f32).contains(&p.x)
+                && !windows[..*i]
+                    .iter()
+                    .any(|f| f.rect.contains(p.x, top - 0.5))
+        });
+        let (on, offset, y) = match window {
+            Some((_, w)) => (Some(w.id), p.x - w.rect.left as f32, w.rect.top as f32),
+            None if p.y + r >= floor => (None, p.x, floor),
+            None => return Some(ball),
+        };
+        if self.snowmen.len() >= MAX_SNOWMEN {
+            let oldest = self.snowmen.remove(0);
+            self.fall_apart(root, &oldest);
+        }
+        self.snowmen.push(Snowman {
+            on,
+            offset,
+            balls: vec![(ball.layer, r)],
+            face: None,
+            foot: Vec2::new(p.x, y),
+        });
+        None
+    }
+
+    /// Keep the snowmen on their windows. One whose window is gone, or no longer
+    /// reaches that far, falls apart.
+    fn stand(&mut self, root: &CALayer, height: f32, windows: &[Window], floor: f32) {
+        for mut snowman in std::mem::take(&mut self.snowmen) {
+            let window = windows.iter().position(|w| Some(w.id) == snowman.on);
+            let in_front = match window {
+                Some(i) => {
+                    let rect = windows[i].rect;
+                    snowman.foot = Vec2::new(rect.left as f32 + snowman.offset, rect.top as f32);
+                    &windows[..i]
+                }
+                None => windows,
+            };
+            let lost = match window {
+                Some(i) => snowman.offset > windows[i].rect.width() as f32,
+                None => snowman.on.is_some(),
+            };
+            if lost {
+                self.fall_apart(root, &snowman);
+                continue;
+            }
+            if snowman.on.is_none() {
+                snowman.foot.y = floor;
+            }
+            let foot = snowman.foot;
+            let hidden = in_front
+                .iter()
+                .any(|w| w.rect.contains(foot.x, foot.y - 1.0));
+            let (centers, _) = snowman.heights();
+            let last = centers.last().copied();
+            for (layer, up) in snowman.layers().zip(centers.into_iter().chain(last)) {
+                layer.setHidden(hidden);
+                layer.setPosition(in_layer(Vec2::new(foot.x, foot.y - up), height));
+            }
+            for (layer, r) in &snowman.balls {
+                let side = *r as f64 * 2.0 / 0.8;
+                layer.setBounds(NSRect::new(NSPoint::ZERO, NSSize::new(side, side)));
+            }
+            self.snowmen.push(snowman);
+        }
+    }
+
+    /// Knock over the snowmen between `left` and `right` on a surface.
+    pub fn topple(&mut self, root: &CALayer, on: Option<u64>, left: f32, right: f32) {
+        let (hit, kept) = std::mem::take(&mut self.snowmen)
+            .into_iter()
+            .partition(|s| s.on == on && (left..=right).contains(&s.foot.x));
+        self.snowmen = kept;
+        let hit: Vec<Snowman> = hit;
+        for snowman in &hit {
+            self.fall_apart(root, snowman);
+        }
+    }
+
+    fn fall_apart(&mut self, root: &CALayer, snowman: &Snowman) {
+        for (&(_, r), up) in snowman.balls.iter().zip(snowman.heights().0) {
+            let center = Vec2::new(snowman.foot.x, snowman.foot.y - up);
+            self.crumble(root, center, r);
+        }
+        for layer in snowman.layers() {
+            layer.removeFromSuperlayer();
+        }
     }
 
     fn crumble(&mut self, root: &CALayer, p: Vec2, radius: f32) {
@@ -346,9 +545,10 @@ mod tests {
             .as_ref()
             .is_some_and(|b| b.radius() > 2.0 * MIN_RADIUS));
         assert!(!field.has_snow_near(Vec2::new(400.0, 98.0), REACH));
-        // Hold it still, so it drops onto the window instead of flying past it.
-        for _ in 0..20 {
-            tick(&mut balls, &mut field, &[Vec2::new(590.0, 98.0)], true);
+        // Throw it down, onto the window.
+        for i in 0..8 {
+            let down = [Vec2::new(590.0, 98.0 + i as f32 * 8.0)];
+            tick(&mut balls, &mut field, &down, true);
         }
         // Let go: it flies, then hits the window.
         for _ in 0..30 {
@@ -363,6 +563,85 @@ mod tests {
         assert!(!balls.active());
         // SAFETY: the layers are only counted.
         assert!(unsafe { root.sublayers() }.is_none_or(|l| l.is_empty()));
+    }
+
+    #[test]
+    fn three_gentle_balls_make_a_snowman_until_it_is_hit_or_swept() {
+        let window = Window {
+            id: 7,
+            rect: Rect::new(100, 300, 700, 560),
+        };
+        let build = |on: Option<u64>| {
+            let root = CALayer::new();
+            let mut balls = Snowballs::default();
+            let mut field = SnowField::new(800.0, 600.0, Config::default());
+            let drop_y = if on.is_some() { 180.0 } else { 480.0 };
+            let x = if on.is_some() { 400.0 } else { 50.0 };
+            for (i, snow) in [4000.0, 2500.0, 1500.0].into_iter().enumerate() {
+                balls.flying.push(Ball {
+                    layer: CALayer::new(),
+                    pos: Vec2::new(x + i as f32 * 4.0, drop_y),
+                    vel: Vec2::new(0.0, 0.0),
+                    snow,
+                    airborne: 0.0,
+                    gentle: true,
+                });
+                step(&mut balls, &root, &mut field, &[window], 60);
+                assert!(balls.flying.is_empty() && balls.snowmen.len() == 1);
+                assert_eq!(balls.snowmen[0].balls.len(), i + 1);
+            }
+            assert!(balls.snowmen[0].on == on && balls.snowmen[0].face.is_some());
+            assert!(!balls.active(), "a snowman at rest costs nothing");
+            (root, balls, field)
+        };
+        fn step(
+            balls: &mut Snowballs,
+            root: &CALayer,
+            field: &mut SnowField,
+            windows: &[Window],
+            ticks: usize,
+        ) {
+            let mouse = Mouse {
+                path: &[],
+                pressed: false,
+                option: false,
+            };
+            for _ in 0..ticks {
+                balls.advance(root, 600.0, &mouse, false, windows, field, |_| false, 0.016);
+            }
+        }
+
+        // Its window carries it along, and closing the window ends it.
+        let (root, mut balls, mut field) = build(Some(7));
+        let moved = Window {
+            id: 7,
+            rect: Rect::new(150, 310, 750, 570),
+        };
+        step(&mut balls, &root, &mut field, &[moved], 1);
+        let foot = balls.snowmen[0].foot;
+        assert_eq!((foot.x, foot.y), (450.0, 310.0));
+        step(&mut balls, &root, &mut field, &[], 1);
+        assert!(balls.snowmen.is_empty());
+
+        // The elf sweeps one off the floor.
+        let (root, mut balls, _) = build(None);
+        balls.topple(&root, Some(7), 0.0, 800.0);
+        assert_eq!(balls.snowmen.len(), 1);
+        balls.topple(&root, None, 40.0, 60.0);
+        assert!(balls.snowmen.is_empty() && !balls.crumbs.is_empty());
+
+        // A thrown ball knocks one over.
+        let (root, mut balls, mut field) = build(None);
+        balls.flying.push(Ball {
+            layer: CALayer::new(),
+            pos: Vec2::new(20.0, 560.0),
+            vel: Vec2::new(900.0, 0.0),
+            snow: 1000.0,
+            airborne: 0.0,
+            gentle: false,
+        });
+        step(&mut balls, &root, &mut field, &[], 5);
+        assert!(balls.snowmen.is_empty() && balls.flying.is_empty());
     }
 
     #[test]
