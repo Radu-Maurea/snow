@@ -39,8 +39,10 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
-use crate::raster::{Bgra, Painter};
-use crate::sim::SnowField;
+use crate::geom::Rect;
+use crate::raster::{Bgra, Ground, Painter};
+use crate::scene::Scene;
+use crate::sim::{Renderable, SnowField};
 
 /// GPU-compositor-backed layered-window renderer for one overlay window.
 ///
@@ -61,6 +63,11 @@ pub struct Renderer {
     pixels: *mut Bgra,
     /// Draws into `pixels`; replaced whenever the surface is.
     painter: Painter,
+    /// What the piles are made of.
+    ground: Ground,
+    /// Kept to be filled again in each frame: the falling flakes and the piles.
+    flakes: Vec<Renderable>,
+    piles: Vec<Renderable>,
 }
 
 impl Renderer {
@@ -77,16 +84,16 @@ impl Renderer {
             old_bitmap,
             pixels,
             painter: Painter::new(width, height),
+            ground: Ground::Snow,
+            flakes: Vec::new(),
+            piles: Vec::new(),
         })
     }
 
     /// Allocate a fresh top-down 32-bit BGRA DIB section selected into a memory
     /// DC. Returns the memory DC, the bitmap, the previously selected object,
     /// and a pointer to the pixel buffer.
-    fn create_surface(
-        width: i32,
-        height: i32,
-    ) -> Result<(HDC, HBITMAP, HGDIOBJ, *mut Bgra)> {
+    fn create_surface(width: i32, height: i32) -> Result<(HDC, HBITMAP, HGDIOBJ, *mut Bgra)> {
         let w = width.max(1);
         let h = height.max(1);
         unsafe {
@@ -144,7 +151,7 @@ impl Renderer {
         self.pixels = pixels;
         self.width = width;
         self.height = height;
-        self.painter = Painter::new(width, height);
+        self.painter = Painter::of(self.ground, width, height);
         Ok(())
     }
 
@@ -153,18 +160,46 @@ impl Renderer {
         (self.width.max(1) as usize) * (self.height.max(1) as usize)
     }
 
-    /// Clear last frame's drawing, then rasterize `field` into the DIB. Does
-    /// nothing if the surface is unavailable.
-    pub fn draw(&mut self, field: &SnowField) {
+    /// Pile up `ground` from now on.
+    pub fn set_ground(&mut self, ground: Ground) {
+        if ground != self.ground {
+            self.ground = ground;
+            // Starts with clearing everything.
+            self.painter = Painter::of(ground, self.width, self.height);
+        }
+    }
+
+    /// Clear last frame's drawing, then rasterize `field` and `scene` into the
+    /// DIB, the scene ending at the taskbar at `floor`. Does nothing if the
+    /// surface is unavailable.
+    pub fn draw(&mut self, field: &SnowField, scene: &Scene, floor: i32) {
         if self.pixels.is_null() {
             return;
         }
         // SAFETY: `pixels` points at a DIB of exactly `pixel_count` BGRA
         // entries and lives as long as `bitmap`; checked non-null above.
         let buf = unsafe { std::slice::from_raw_parts_mut(self.pixels, self.pixel_count()) };
-        self.painter.begin_frame(buf);
-        self.painter
-            .draw(buf, field.window_rects(), field.renderables());
+        let painter = &mut self.painter;
+        self.flakes.clear();
+        self.piles.clear();
+        for item in field.renderables() {
+            match item {
+                Renderable::Flake { .. } => self.flakes.push(item),
+                Renderable::Pile { .. } => self.piles.push(item),
+            }
+        }
+        let taskbar = Rect::new(0, floor, self.width, self.height);
+        let in_front = || field.window_rects().chain([taskbar]);
+
+        painter.begin_frame(buf);
+        painter.hide_behind(in_front());
+        scene.draw_behind(painter, buf);
+        painter.draw(buf, field.window_rects(), self.piles.drain(..));
+        painter.hide_behind(in_front());
+        self.flakes.retain(|f| !scene.draw_bit(painter, buf, f));
+        painter.draw(buf, field.window_rects(), self.flakes.drain(..));
+        painter.hide_behind(in_front());
+        scene.draw_in_front(painter, buf);
     }
 
     /// Present the buffer to the layered window via [`UpdateLayeredWindow`].
@@ -191,7 +226,7 @@ impl Renderer {
                 self.bitmap = bitmap;
                 self.old_bitmap = old_bitmap;
                 self.pixels = pixels;
-                self.painter = Painter::new(w, h);
+                self.painter = Painter::of(self.ground, w, h);
             }
             return Err(e);
         }

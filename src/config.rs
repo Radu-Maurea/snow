@@ -145,8 +145,11 @@ impl DisplaySelection {
         match self {
             DisplaySelection::All => (0..monitor_count).collect(),
             DisplaySelection::Some(indices) => {
-                let mut out: Vec<usize> =
-                    indices.iter().copied().filter(|&i| i < monitor_count).collect();
+                let mut out: Vec<usize> = indices
+                    .iter()
+                    .copied()
+                    .filter(|&i| i < monitor_count)
+                    .collect();
                 out.sort_unstable();
                 out.dedup();
                 out
@@ -199,6 +202,32 @@ pub struct Settings {
     /// What to pause when a display is covered.
     #[serde(default)]
     pub pause_scope: PauseScope,
+    /// What is chosen in the tray menu on Windows. macOS keeps its own.
+    #[serde(default)]
+    pub extras: Extras,
+}
+
+/// The season and what comes with it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Extras {
+    /// The name of one of [`crate::season::CHOICES`]; any other follows the date.
+    pub season: String,
+    pub lights: bool,
+    /// Whether Santa and the like fly by.
+    pub visitors: bool,
+    pub rain: bool,
+}
+
+impl Default for Extras {
+    fn default() -> Self {
+        Self {
+            season: "auto".into(),
+            lights: true,
+            visitors: true,
+            rain: false,
+        }
+    }
 }
 
 impl Settings {
@@ -208,6 +237,7 @@ impl Settings {
     /// the `density` from the chosen intensity. Every other field (fall speed,
     /// wind, pile caps, growth, shake) keeps its tuned default. This is the
     /// bridge the live-apply path pushes into each monitor's `SnowField`.
+    #[cfg(any(target_os = "macos", test))] // Windows: `scene::Look::sim_config`.
     pub fn to_sim_config(&self) -> crate::sim::Config {
         crate::sim::Config {
             density: self.intensity.density(),
@@ -224,6 +254,7 @@ impl Settings {
             intensity: self.intensity,
             displays: self.displays.normalized(monitor_count),
             pause_scope: self.pause_scope,
+            extras: self.extras.clone(),
         }
     }
 
@@ -356,6 +387,11 @@ mod tests {
             intensity: Intensity::Max,
             displays: DisplaySelection::Some(vec![0, 2]),
             pause_scope: PauseScope::AllDisplays,
+            extras: Extras {
+                season: "easter".into(),
+                rain: true,
+                ..Extras::default()
+            },
         };
         let toml = s.to_toml_string().expect("serialize");
         let back = Settings::from_toml_str(&toml).expect("deserialize");
@@ -422,7 +458,10 @@ mod tests {
 
     #[test]
     fn medium_equals_sim_default_density() {
-        assert_eq!(Intensity::Medium.density(), crate::sim::Config::default().density);
+        assert_eq!(
+            Intensity::Medium.density(),
+            crate::sim::Config::default().density
+        );
     }
 
     #[test]
@@ -471,7 +510,10 @@ mod tests {
     #[test]
     fn selected_indices_all() {
         assert_eq!(DisplaySelection::All.selected_indices(3), vec![0, 1, 2]);
-        assert_eq!(DisplaySelection::All.selected_indices(0), Vec::<usize>::new());
+        assert_eq!(
+            DisplaySelection::All.selected_indices(0),
+            Vec::<usize>::new()
+        );
     }
 
     #[test]
@@ -566,6 +608,7 @@ mod tests {
             intensity: Intensity::High,
             displays: DisplaySelection::Some(vec![]),
             pause_scope: PauseScope::AllDisplays,
+            extras: Extras::default(),
         };
         let n = s.normalized(2);
         assert_eq!(n.displays, DisplaySelection::All);
@@ -576,7 +619,13 @@ mod tests {
 
     #[test]
     fn overlays_hidden_empty() {
-        assert_eq!(overlays_hidden(PauseScope::ThatDisplay, &[]), Vec::<bool>::new());
-        assert_eq!(overlays_hidden(PauseScope::AllDisplays, &[]), Vec::<bool>::new());
+        assert_eq!(
+            overlays_hidden(PauseScope::ThatDisplay, &[]),
+            Vec::<bool>::new()
+        );
+        assert_eq!(
+            overlays_hidden(PauseScope::AllDisplays, &[]),
+            Vec::<bool>::new()
+        );
     }
 }

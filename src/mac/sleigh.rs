@@ -124,8 +124,8 @@ impl Sleigh {
                 tilt += (*t * 11.0).sin() * 0.4 * (-*t * 1.6).exp();
             }
             f.layer.setContentsRect(frame_rect(match self.who {
-                Flyer::Santa => arm_frame(f.time),
-                _ => wing_frame(f.time),
+                Flyer::Santa => art::arm_frame(f.time),
+                _ => art::wing_frame(f.time),
             }));
             f.layer.setPosition(in_layer(f.pos, size.1));
             let (sin, cos) = (tilt as f64).sin_cos();
@@ -244,22 +244,6 @@ impl Sleigh {
     }
 }
 
-/// Santa waves a few times, holds the arm up, and starts over.
-fn arm_frame(time: f32) -> usize {
-    const SWING: [usize; 4] = [2, 1, 0, 1];
-    let t = time % 2.6;
-    if t < 1.92 {
-        SWING[(t / 0.12) as usize % SWING.len()]
-    } else {
-        2
-    }
-}
-
-/// Wings beat down, up and down again, or a cloak flaps.
-fn wing_frame(time: f32) -> usize {
-    [0, 1, 2, 1][(time * 7.0) as usize % 4]
-}
-
 /// The part of the picture that shows `frame`, as a fraction of it.
 fn frame_rect(frame: usize) -> NSRect {
     let width = 1.0 / ARM_FRAMES as f64;
@@ -294,12 +278,15 @@ mod tests {
 
     #[test]
     fn santa_waves_through_every_frame() {
-        let frames: Vec<usize> = (0..260).map(|i| arm_frame(i as f32 * 0.01)).collect();
+        let frames: Vec<usize> = (0..260).map(|i| art::arm_frame(i as f32 * 0.01)).collect();
         for frame in 0..ARM_FRAMES {
             assert!(frames.contains(&frame));
         }
         assert!(frames.iter().all(|&f| f < ARM_FRAMES));
-        assert_eq!([0.0, 0.15, 0.3, 0.45, 0.6].map(wing_frame), [0, 1, 2, 1, 0]);
+        assert_eq!(
+            [0.0, 0.15, 0.3, 0.45, 0.6].map(art::wing_frame),
+            [0, 1, 2, 1, 0]
+        );
     }
 
     #[test]

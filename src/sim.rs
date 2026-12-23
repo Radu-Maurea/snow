@@ -480,7 +480,7 @@ impl SnowField {
     /// floor (the field never force-culls to shrink), while a higher `density`
     /// is topped up by [`maintain_density`](SnowField::maintain_density) on the
     /// next [`step`](SnowField::step). Existing piles are untouched. This is the
-    /// hook the Windows live-apply path pushes `Settings::to_sim_config()` into.
+    /// hook the Windows live-apply path pushes `Look::sim_config()` into.
     pub fn set_config(&mut self, cfg: Config) {
         if self.cfg.loose_snow_settles && !cfg.loose_snow_settles {
             // What had piled up goes back to an ordinary layer.
@@ -566,7 +566,7 @@ impl SnowField {
     }
 
     /// Current number of active (falling) flakes.
-    #[cfg(test)]
+    #[cfg(any(windows, test))]
     pub fn active_count(&self) -> usize {
         self.flakes.len()
     }

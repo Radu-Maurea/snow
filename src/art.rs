@@ -1,8 +1,11 @@
 //! The pictures of the seasons other than winter, all drawn here: small pixel
 //! art for whoever flies by or sweeps, smooth shapes for what drifts.
 
-use super::season::{Drift, Flyer, Season};
+// Windows shows only some of them so far.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use crate::raster::{blend, paint, smoothstep, Bgra, Rgb};
+use crate::season::{Drift, Flyer, Season};
 
 const WHITE: Rgb = Rgb(252.0, 252.0, 250.0);
 const BLACK: Rgb = Rgb(34.0, 32.0, 44.0);
@@ -538,6 +541,22 @@ pub fn rain(width: i32, height: i32, count: usize, length: f32) -> Vec<Bgra> {
         }
     }
     buf
+}
+
+/// Santa waves a few times, holds the arm up, and starts over.
+pub fn arm_frame(time: f32) -> usize {
+    const SWING: [usize; 4] = [2, 1, 0, 1];
+    let t = time % 2.6;
+    if t < 1.92 {
+        SWING[(t / 0.12) as usize % SWING.len()]
+    } else {
+        2
+    }
+}
+
+/// Wings beat down, up and down again, or a cloak flaps.
+pub fn wing_frame(time: f32) -> usize {
+    [0, 1, 2, 1][(time * 7.0) as usize % 4]
 }
 
 /// Size of what [`built`] draws.

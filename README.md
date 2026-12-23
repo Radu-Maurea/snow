@@ -24,7 +24,17 @@ snowing and goes fully idle (near 0% CPU) when paused.
   resize, minimize or close it and the snow shakes off.
 - **Cursor scatters snow.** Moving the pointer deflects nearby falling flakes
   and knocks settled piles loose, so you can push the snow around.
-- **System tray toggle, settings and quit.** A notification-area icon offers
+- **Seasons.** *Season* in the tray menu follows the date, or stays on the one you
+  choose: snow in winter; cherry petals in spring, with painted eggs in the piles
+  around Easter; dandelions, butterflies, bubbles and at night fireflies in summer;
+  leaves in autumn. Petals, leaves and sand pile up like snow. In summer and autumn
+  the sun hangs in the corner, and the moon from 20:00 to 6:00.
+- **String of lights** along the top of the screen, twinkling, with blossoms, eggs,
+  shells or pumpkins in the other seasons.
+- **Santa and other visitors** cross the sky behind your windows every 50 seconds: a
+  stork in spring, a gull or an owl in summer, geese or a witch in autumn.
+- **Rain in autumn**, off at first. These three have a switch each in the tray menu.
+- **System tray toggle, settings and quit.** A notification-area icon also offers
   *Toggle snow* (pause/resume), *Settings…*, and *Quit*.
 - **Cozy settings window.** *Settings…* opens a log-cabin-themed window (built
   with [Slint](https://slint.dev), compiled into the one native binary) where
@@ -145,7 +155,13 @@ differs: snow lands on the Dock and on the bottom edge of the screen, and the
 overlay draws one pixel per point, scaled up on Retina displays. Falling snow
 is not simulated flake by flake but a few ready-made pictures that get moved, a
 few times a second and not at all while windows cover the sky: the window
-server's work grows with how often anything moves. The rest of this document describes the Windows version.
+server's work grows with how often anything moves.
+
+Windows has the seasons, the lights, the visitors and the rain, drawn by
+`src/scene.rs` into the same buffer as the snow. The rest of the list above
+(snowballs, the elf, notes, screenshots, folders, Eco and so on) is on macOS only.
+
+The rest of this document describes the Windows version.
 
 ## Build (Windows)
 

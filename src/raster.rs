@@ -13,7 +13,7 @@ use crate::sim::Renderable;
 
 /// One premultiplied BGRA pixel (little-endian byte order: blue,
 /// green, red, alpha).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct Bgra {
     pub b: u8,
@@ -42,7 +42,6 @@ pub struct Painter {
 
 /// What settles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum Ground {
     Snow,
     /// Of cherry trees.
@@ -82,7 +81,6 @@ const TEXTURE: (usize, usize) = (256, 48);
 const EGG_HALF: f32 = 7.0;
 const EGGLESS: f32 = 64.0;
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 impl Texture {
     fn new(ground: Ground) -> Option<Self> {
         let (w, h) = TEXTURE;
@@ -220,7 +218,6 @@ impl Painter {
     }
 
     /// The same, for piles of something else than snow.
-    #[cfg(target_os = "macos")]
     pub fn of(ground: Ground, width: i32, height: i32) -> Self {
         Self {
             texture: Texture::new(ground),
@@ -333,6 +330,227 @@ impl Painter {
                         window_edges,
                         self.texture.as_ref(),
                     ));
+                }
+            }
+        }
+    }
+}
+
+/// A ready-made picture, premultiplied like the buffer it is drawn into.
+#[cfg(any(windows, test))]
+pub struct Picture {
+    pub width: i32,
+    pub height: i32,
+    /// Row by row from the top.
+    pub pixels: Vec<Bgra>,
+    /// The parts of its rows that are not clear, as (row, from, to).
+    runs: Vec<(i32, i32, i32)>,
+}
+
+/// Where and how [`Painter::sprite`] draws a picture.
+#[cfg(any(windows, test))]
+pub struct Placing {
+    /// Where its middle goes.
+    pub at: crate::geom::Vec2,
+    /// Clockwise, in radians.
+    pub angle: f32,
+    /// How large across and down; negative to mirror it.
+    pub scale: (f32, f32),
+    /// 0 to 1.
+    pub opacity: f32,
+    /// Pixel art: enlarge it without blurring.
+    pub sharp: bool,
+}
+
+#[cfg(any(windows, test))]
+impl Picture {
+    pub fn new(width: i32, height: i32, mut pixels: Vec<Bgra>) -> Self {
+        assert_eq!(pixels.len(), (width * height) as usize);
+        for p in &mut pixels {
+            // As `over` needs it; rounding may have made it a little brighter.
+            (p.b, p.g, p.r) = (p.b.min(p.a), p.g.min(p.a), p.r.min(p.a));
+        }
+        let mut runs = Vec::new();
+        for (row, line) in pixels.chunks_exact(width as usize).enumerate() {
+            let mut x = 0;
+            for run in line.chunk_by(|a, b| (a.a > 0) == (b.a > 0)) {
+                let from = x;
+                x += run.len() as i32;
+                if run[0].a > 0 {
+                    runs.push((row as i32, from, x));
+                }
+            }
+        }
+        Self {
+            width,
+            height,
+            pixels,
+            runs,
+        }
+    }
+
+    /// The pixel at `(x, y)`, clear outside of the picture.
+    fn at(&self, x: i32, y: i32) -> Bgra {
+        if (0..self.width).contains(&x) && (0..self.height).contains(&y) {
+            self.pixels[(y * self.width + x) as usize]
+        } else {
+            Bgra::default()
+        }
+    }
+
+    /// The colour between the pixels around `(u, v)`.
+    fn smooth(&self, u: f32, v: f32) -> Bgra {
+        let (u, v) = (u - 0.5, v - 0.5);
+        let (x, y) = (u.floor(), v.floor());
+        let (fx, fy) = (((u - x) * 16.0) as u32, ((v - y) * 16.0) as u32);
+        let (x, y) = (x as i32, y as i32);
+        let around = [
+            (self.at(x, y), (16 - fx) * (16 - fy)),
+            (self.at(x + 1, y), fx * (16 - fy)),
+            (self.at(x, y + 1), (16 - fx) * fy),
+            (self.at(x + 1, y + 1), fx * fy),
+        ];
+        let mix = |part: fn(&Bgra) -> u8| {
+            let sum: u32 = around.iter().map(|(p, share)| part(p) as u32 * share).sum();
+            (sum >> 8) as u8
+        };
+        Bgra {
+            b: mix(|p| p.b),
+            g: mix(|p| p.g),
+            r: mix(|p| p.r),
+            a: mix(|p| p.a),
+        }
+    }
+}
+
+/// Put `src` over `dst`, both premultiplied, `opacity` being 0 to 256. Two
+/// colours at a time, which fits as none is brighter than its opacity.
+#[cfg(any(windows, test))]
+#[inline]
+fn over(dst: &mut Bgra, src: Bgra, opacity: u32) {
+    if src.a == 255 && opacity == 256 {
+        *dst = src;
+        return;
+    }
+    const PAIR: u32 = 0x00ff_00ff;
+    let pairs = |p: Bgra| {
+        let (b, g, r, a) = (p.b as u32, p.g as u32, p.r as u32, p.a as u32);
+        [b | r << 16, g | a << 16]
+    };
+    let [br, ga] = pairs(src).map(|s| ((s * opacity) >> 8) & PAIR);
+    let through = 255 - (ga >> 16);
+    let [dst_br, dst_ga] = pairs(*dst).map(|d| {
+        let d = d * through + 0x0080_0080;
+        ((d + ((d >> 8) & PAIR)) >> 8) & PAIR
+    });
+    let (br, ga) = (br + dst_br, ga + dst_ga);
+    *dst = Bgra {
+        b: br as u8,
+        g: ga as u8,
+        r: (br >> 16) as u8,
+        a: (ga >> 16) as u8,
+    };
+}
+
+#[cfg(any(windows, test))]
+impl Painter {
+    /// Hide the pictures drawn next behind all of `windows`.
+    pub fn hide_behind(&mut self, windows: impl Iterator<Item = Rect>) {
+        self.windows.clear();
+        self.windows.extend(windows);
+    }
+
+    /// The part of `b` that is on screen, unless a window hides all of it. Also
+    /// notes it to be cleared, and the windows in front of it.
+    fn visible(&mut self, b: PixelBox) -> Option<PixelBox> {
+        let b = PixelBox {
+            x0: b.x0.max(0),
+            y0: b.y0.max(0),
+            x1: b.x1.min(self.width),
+            y1: b.y1.min(self.height),
+        };
+        if b.x0 >= b.x1 || b.y0 >= b.y1 {
+            return None;
+        }
+        let edges = (b.x0 as f32, b.y0 as f32, b.x1 as f32, b.y1 as f32);
+        select_clip(&mut self.clip, &self.windows, edges);
+        let hidden = self.clip.iter().any(|r| {
+            r.left <= b.x0 && r.top <= b.y0 && r.right >= b.x1 && r.bottom >= b.y1
+        });
+        if hidden {
+            return None;
+        }
+        self.drawn.push(b);
+        Some(b)
+    }
+
+    fn is_covered(&self, x: i32, y: i32) -> bool {
+        let inside = |r: &Rect| r.contains(x as f32 + 0.5, y as f32 + 0.5);
+        self.clip.iter().any(inside)
+    }
+
+    /// Draw `picture` as it is with its top left corner at `(left, top)`.
+    pub fn blit(&mut self, buf: &mut [Bgra], picture: &Picture, left: i32, top: i32, opacity: f32) {
+        let whole = PixelBox {
+            x0: left,
+            y0: top,
+            x1: left + picture.width,
+            y1: top + picture.height,
+        };
+        let Some(b) = self.visible(whole) else {
+            return;
+        };
+        let opacity = (opacity * 256.0) as u32;
+        for &(row, from, to) in &picture.runs {
+            let y = top + row;
+            let (x0, x1) = ((left + from).max(b.x0), (left + to).min(b.x1));
+            if y < b.y0 || y >= b.y1 || x0 >= x1 {
+                continue;
+            }
+            let src = (row * picture.width - left) as isize;
+            let src = &picture.pixels[(src + x0 as isize) as usize..(src + x1 as isize) as usize];
+            let dst = (y * self.width) as usize;
+            let dst = &mut buf[dst + x0 as usize..dst + x1 as usize];
+            for ((x, dst), &src) in (x0..).zip(dst).zip(src) {
+                if self.clip.is_empty() || !self.is_covered(x, y) {
+                    over(dst, src, opacity);
+                }
+            }
+        }
+    }
+
+    /// Draw `picture` turned and resized.
+    pub fn sprite(&mut self, buf: &mut [Bgra], picture: &Picture, placing: &Placing) {
+        let Placing { at, scale, .. } = *placing;
+        let opacity = (placing.opacity.clamp(0.0, 1.0) * 256.0) as u32;
+        if opacity == 0 || scale.0 == 0.0 || scale.1 == 0.0 {
+            return;
+        }
+        let (sin, cos) = placing.angle.sin_cos();
+        let (mid_u, mid_v) = (picture.width as f32 / 2.0, picture.height as f32 / 2.0);
+        let (w, h) = (mid_u * scale.0.abs(), mid_v * scale.1.abs());
+        let reach_x = w * cos.abs() + h * sin.abs() + 1.0;
+        let reach_y = w * sin.abs() + h * cos.abs() + 1.0;
+        let Some(b) = self.visible(PixelBox {
+            x0: (at.x - reach_x).floor() as i32,
+            y0: (at.y - reach_y).floor() as i32,
+            x1: (at.x + reach_x).ceil() as i32,
+            y1: (at.y + reach_y).ceil() as i32,
+        }) else {
+            return;
+        };
+        for y in b.y0..b.y1 {
+            let dy = y as f32 + 0.5 - at.y;
+            for x in b.x0..b.x1 {
+                let dx = x as f32 + 0.5 - at.x;
+                let u = (dx * cos + dy * sin) / scale.0 + mid_u;
+                let v = (dy * cos - dx * sin) / scale.1 + mid_v;
+                let src = match placing.sharp {
+                    true => picture.at(u.floor() as i32, v.floor() as i32),
+                    false => picture.smooth(u, v),
+                };
+                if src.a > 0 && !self.is_covered(x, y) {
+                    over(&mut buf[(y * self.width + x) as usize], src, opacity);
                 }
             }
         }
@@ -613,7 +831,6 @@ pub fn crystal_sheet(
 
 /// A `width * height` image, each pixel as `color_at` its center says: a colour
 /// and its opacity, or nothing.
-#[cfg(target_os = "macos")]
 pub fn paint(
     width: i32,
     height: i32,
@@ -695,8 +912,14 @@ pub fn wire_sprite(width: i32, height: i32, x_at: impl Fn(f32) -> f32) -> Vec<Bg
     })
 }
 
+pub const BULB_COLORS: [(u8, u8, u8); 4] = [
+    (255, 72, 66),
+    (255, 196, 60),
+    (70, 214, 110),
+    (84, 156, 255),
+];
+
 /// A lit bulb with its glow and socket.
-#[cfg(target_os = "macos")]
 pub fn bulb_sprite(size: i32, (r, g, b): (u8, u8, u8)) -> Vec<Bgra> {
     let c = size as f32 / 2.0;
     let color = Rgb(r as f32, g as f32, b as f32);
@@ -1008,7 +1231,7 @@ pub fn tinsel_sprite(
 }
 
 /// Size of [`elf_sprite`].
-#[cfg(target_os = "macos")]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const ELF_SIZE: (i32, i32) = (24, 26);
 
 /// A pixel-art elf with a broom, facing right: standing (0) or walking (1, 2).

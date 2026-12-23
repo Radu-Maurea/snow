@@ -16,12 +16,12 @@ use objc2_core_graphics::CGColor;
 use objc2_foundation::{ns_string, NSPoint, NSRect, NSSize, NSString};
 use objc2_quartz_core::{kCATruncationEnd, CALayer, CATextLayer};
 
-use super::lights::BULB_COLORS;
 use super::prefs::{self, Feature};
 use super::season::{self, Season};
 use super::sky::{image, image_layer, overlay_window};
 use super::{art, show, to_cocoa, with_app, without_animation, OVERLAY_LEVEL};
 use crate::geom::Rect;
+use crate::raster::BULB_COLORS;
 use crate::raster::{self, Rgb};
 
 /// Most notes at once; more would not fit an old, small display.

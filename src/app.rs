@@ -30,12 +30,14 @@
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::Result;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Globalization::GetUserDefaultLocaleName;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     CreateWaitableTimerExW, SetWaitableTimer, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, INFINITE,
     TIMER_ALL_ACCESS,
@@ -48,10 +50,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DESTROY, WM_QUIT, WNDCLASSW, WS_OVERLAPPED,
 };
 
-use crate::config::{self, PauseScope, Settings};
+use crate::config::{self, Extras, PauseScope, Settings};
 use crate::geom::Vec2;
 use crate::monitor::enumerate_monitors;
 use crate::overlay;
+use crate::scene::{Clock, Look};
+use crate::season;
 use crate::tray::{self, Tray, TrayCommand, TRAY_CALLBACK_MSG};
 use crate::windows_scan;
 
@@ -59,7 +63,8 @@ use crate::windows_scan;
 /// loop sleeps the remainder of each 16.6 ms slice, so the cost is bounded.
 const TARGET_FPS: u32 = 60;
 
-/// Per-frame budget derived from [`TARGET_FPS`].
+/// Per-frame budget derived from [`TARGET_FPS`]: snow, or moving windows. What
+/// else there is may need less, see [`crate::scene::Scene::frame`].
 const FRAME_BUDGET: Duration = Duration::from_nanos(1_000_000_000 / TARGET_FPS as u64);
 
 /// How often all top-level windows are re-enumerated, picking up newly opened
@@ -194,7 +199,7 @@ pub fn run() -> Result<()> {
 /// returns), matching [`config::DisplaySelection`]: with the default
 /// [`config::DisplaySelection::All`] every monitor gets an overlay, as today.
 fn create_overlays(settings: &Settings) -> Vec<HWND> {
-    let cfg = settings.to_sim_config();
+    let look = look(settings);
     let monitors = enumerate_monitors();
     settings
         .displays
@@ -206,7 +211,7 @@ fn create_overlays(settings: &Settings) -> Vec<HWND> {
             // overlay creates its field at Config::default(); push the
             // configured one so startup honors the persisted intensity.
             unsafe {
-                overlay::with_state(hwnd, |state| state.field.set_config(cfg));
+                overlay::with_state(hwnd, |state| state.set_look(look));
             }
         })
         .collect()
@@ -218,7 +223,7 @@ fn create_overlays(settings: &Settings) -> Vec<HWND> {
 ///
 /// Live application has three parts, matching the three settings fields:
 ///
-/// * **Intensity** — push `settings.to_sim_config()` into every remaining
+/// * **Intensity** — push what the settings show into every remaining
 ///   overlay's [`SnowField`] via [`overlay::with_state`] +
 ///   [`crate::sim::SnowField::set_config`]; the density change takes effect on
 ///   the next step.
@@ -234,9 +239,16 @@ fn apply_pending_settings(overlays: &mut Vec<HWND>, settings_rx: &Receiver<Setti
     while let Ok(s) = settings_rx.try_recv() {
         latest = Some(s);
     }
-    let Some(settings) = latest else {
+    let Some(mut settings) = latest else {
         return false;
     };
+    // The settings window does not know what was chosen in the menu since it
+    // was opened, and has saved what it does know.
+    let extras = control(|c| c.settings.extras.clone());
+    if settings.extras != extras {
+        settings.extras = extras;
+        crate::settings_window::save_with_feedback(&settings);
+    }
 
     // Store the new settings (pause scope + the full settings the frame loop
     // and any later display-change rebuild read back).
@@ -250,10 +262,10 @@ fn apply_pending_settings(overlays: &mut Vec<HWND>, settings_rx: &Receiver<Setti
     let rebuilt = reconcile_overlays(overlays, &settings);
 
     // Intensity: push the new density into every (remaining) field.
-    let cfg = settings.to_sim_config();
+    let look = look(&settings);
     for &hwnd in overlays.iter() {
         unsafe {
-            overlay::with_state(hwnd, |state| state.field.set_config(cfg));
+            overlay::with_state(hwnd, |state| state.set_look(look));
         }
     }
 
@@ -282,7 +294,7 @@ fn reconcile_overlays(overlays: &mut Vec<HWND>, settings: &Settings) -> bool {
         .collect();
 
     let mut changed = false;
-    let cfg = settings.to_sim_config();
+    let look = look(settings);
 
     // Destroy overlays whose monitor is no longer selected (or vanished).
     overlays.retain(|&hwnd| {
@@ -309,7 +321,7 @@ fn reconcile_overlays(overlays: &mut Vec<HWND>, settings: &Settings) -> bool {
         }
         if let Ok(hwnd) = overlay::create_overlay(monitor) {
             unsafe {
-                overlay::with_state(hwnd, |state| state.field.set_config(cfg));
+                overlay::with_state(hwnd, |state| state.set_look(look));
             }
             overlays.push(hwnd);
             changed = true;
@@ -403,12 +415,21 @@ fn run_loop(overlays: &mut Vec<HWND>, settings_rx: &Receiver<Settings>) {
 
         // Full window scan a few times per second; otherwise just re-read the
         // known windows' positions so dragged windows are tracked every frame.
+        let before = windows.clone();
         if frame_now - last_scan >= RESCAN_INTERVAL {
             windows = windows_scan::enumerate_windows(overlays);
             last_scan = frame_now;
+            // The date, the hour or the choices in the menu may have changed.
+            let look = control(|c| look(&c.settings));
+            for &hwnd in overlays.iter() {
+                unsafe {
+                    overlay::with_state(hwnd, |state| state.set_look(look));
+                }
+            }
         } else {
             windows_scan::refresh_windows(&mut windows);
         }
+        let windows_move = windows != before;
 
         // Current cursor position in virtual-desktop pixels.
         let cursor = current_cursor();
@@ -434,20 +455,28 @@ fn run_loop(overlays: &mut Vec<HWND>, settings_rx: &Receiver<Settings>) {
         // A hidden overlay's field is not stepped, so it freezes exactly where
         // it was and resumes seamlessly. The overlay is shown again only after
         // a fresh frame has been presented, so it never flashes stale snow.
+        let mut budget = None;
         for (&hwnd, &hide) in overlays.iter().zip(hidden.iter()) {
             if hide {
                 overlay::set_visible(hwnd, false);
                 continue;
             }
-            unsafe {
+            let enough = unsafe {
                 overlay::with_state(hwnd, |state| {
                     advance_and_render(state, &windows, cursor, dt);
-                });
-            }
+                    // Falling snow and scattered bits need every frame.
+                    match state.field.active_count() {
+                        0 => state.scene.frame(),
+                        _ => FRAME_BUDGET,
+                    }
+                })
+            };
+            budget = budget.into_iter().chain(enough).min();
             overlay::set_visible(hwnd, true);
         }
 
-        next_frame = frame_now + FRAME_BUDGET;
+        let budget = budget.filter(|_| !windows_move);
+        next_frame = frame_now + budget.unwrap_or(FRAME_BUDGET);
     }
 }
 
@@ -481,9 +510,10 @@ fn advance_and_render(
     }
 
     state.field.step(dt);
+    state.scene.advance(dt);
 
     if let Some(renderer) = state.renderer.as_mut() {
-        renderer.draw(&state.field);
+        renderer.draw(&state.field, &state.scene, monitor.floor_y());
         let _ = renderer.end_frame(monitor.bounds.left, monitor.bounds.top);
     }
 }
@@ -568,6 +598,43 @@ fn drain_and_check_rebuild(overlays: &[HWND]) -> bool {
         }
     }
     rebuild
+}
+
+/// What `settings` show now.
+fn look(settings: &Settings) -> Look {
+    let now = unsafe { GetLocalTime() };
+    Look::new(
+        settings,
+        &Clock {
+            year: now.wYear.into(),
+            month: now.wMonth.into(),
+            day: now.wDay.into(),
+            hour: now.wHour.into(),
+            orthodox: orthodox_country(),
+        },
+    )
+}
+
+/// Whether the user lives where Easter follows the Orthodox calendar.
+fn orthodox_country() -> bool {
+    static KNOWN: OnceLock<bool> = OnceLock::new();
+    *KNOWN.get_or_init(|| {
+        // LOCALE_NAME_MAX_LENGTH, with the zero at the end.
+        let mut name = [0; 85];
+        let length = unsafe { GetUserDefaultLocaleName(&mut name) }.max(1) as usize - 1;
+        season::orthodox(&String::from_utf16_lossy(&name[..length]))
+    })
+}
+
+/// Change what comes with the season, and keep it for the next start.
+fn change_extras(change: impl FnOnce(&mut Extras)) {
+    let settings = CONTROL.with(|c| {
+        let settings = &mut c.borrow_mut().settings;
+        change(&mut settings.extras);
+        settings.clone()
+    });
+    // May show a message box, so nothing is borrowed any more.
+    crate::settings_window::save_with_feedback(&settings);
 }
 
 /// Read the current cursor position in virtual-desktop pixels.
@@ -774,10 +841,11 @@ extern "system" fn owner_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
         match msg {
             TRAY_CALLBACK_MSG => {
                 if tray::is_menu_click(lparam) {
-                    let running = control(|c| c.running);
+                    let (running, extras) =
+                        control(|c| (c.running, c.settings.extras.clone()));
                     CONTROL.with(|c| {
                         if let Some(t) = c.borrow().tray.as_ref() {
-                            t.show_menu(running);
+                            t.show_menu(running, &extras);
                         }
                     });
                 }
@@ -798,6 +866,12 @@ extern "system" fn owner_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: L
                         CONTROL.with(|c| c.borrow_mut().quit = true);
                         PostQuitMessage(0);
                     }
+                    TrayCommand::Season(i) => {
+                        change_extras(|e| e.season = season::CHOICES[i].2.into());
+                    }
+                    TrayCommand::Lights => change_extras(|e| e.lights = !e.lights),
+                    TrayCommand::Visitors => change_extras(|e| e.visitors = !e.visitors),
+                    TrayCommand::Rain => change_extras(|e| e.rain = !e.rain),
                     TrayCommand::Ignored => {}
                 }
                 LRESULT(0)

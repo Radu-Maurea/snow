@@ -25,6 +25,7 @@ use windows::Win32::Foundation::{BOOL, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 
 /// Information about a single display, gathered once per enumeration.
 #[derive(Clone, Copy, Debug)]
@@ -38,6 +39,8 @@ pub struct MonitorInfo {
     /// coordinate space. Snow rests on its bottom edge, i.e. the top of a
     /// bottom taskbar.
     pub work_area: RECT,
+    /// Pixels in a point, 1.0 at 96 DPI.
+    pub scale: f32,
 }
 
 impl MonitorInfo {
@@ -58,11 +61,23 @@ impl MonitorInfo {
     pub fn floor_y(&self) -> i32 {
         self.work_area.bottom - self.bounds.top
     }
+
+    /// The top of the work area in the same pixels: 0 without a taskbar there.
+    pub fn top_y(&self) -> i32 {
+        self.work_area.top - self.bounds.top
+    }
 }
 
 /// Collector threaded through the `EnumDisplayMonitors` callback via `LPARAM`.
 struct Collector {
     monitors: Vec<MonitorInfo>,
+}
+
+fn scale(monitor: HMONITOR) -> f32 {
+    let (mut x, mut y) = (96, 96);
+    // Leaves them alone if it fails.
+    let _ = unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y) };
+    x as f32 / 96.0
 }
 
 /// Callback invoked once per monitor by [`EnumDisplayMonitors`]. Reads the
@@ -92,6 +107,7 @@ unsafe extern "system" fn monitor_proc(
             handle: hmonitor,
             bounds: mi.rcMonitor,
             work_area: mi.rcWork,
+            scale: scale(hmonitor),
         });
     }
 

@@ -242,13 +242,8 @@ pub fn set_notes(notes: &[String]) {
 
 /// Whether Easter is on the date of the Orthodox church where the user lives.
 pub fn orthodox_country() -> bool {
-    const COUNTRIES: [&str; 13] = [
-        "BG", "BY", "CY", "ET", "GE", "GR", "MD", "ME", "MK", "RO", "RS", "RU", "UA",
-    ];
-    // Like "ro_RO", from the system's own settings.
-    let locale = text("AppleLocale").unwrap_or_default();
-    let country = locale.split(['_', '-', '@']).skip(1);
-    country.into_iter().any(|c| COUNTRIES.contains(&c))
+    // From the system's own settings.
+    crate::season::orthodox(&text("AppleLocale").unwrap_or_default())
 }
 
 pub fn text(key: &'static str) -> Option<String> {

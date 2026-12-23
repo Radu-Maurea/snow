@@ -91,12 +91,10 @@ use slint::{ComponentHandle, Model, ModelRc, VecModel};
 /// the-engine warning box shown from this settings thread (its own event loop),
 /// plus an `OutputDebugStringW` line for logs. A successful save is silent.
 #[cfg(windows)]
-fn save_with_feedback(settings: &Settings) {
+pub fn save_with_feedback(settings: &Settings) {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, MB_ICONWARNING, MB_OK, MB_TOPMOST,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, MB_TOPMOST};
 
     let Err(err) = crate::config::save(settings) else {
         return;
@@ -124,7 +122,9 @@ fn save_with_feedback(settings: &Settings) {
 /// notice is shown by the system, outside this process's event loop.
 #[cfg(target_os = "macos")]
 pub fn save_with_feedback(settings: &Settings) {
-    use objc2_core_foundation::{kCFUserNotificationCautionAlertLevel, CFString, CFUserNotification};
+    use objc2_core_foundation::{
+        kCFUserNotificationCautionAlertLevel, CFString, CFUserNotification,
+    };
 
     let Err(err) = crate::config::save(settings) else {
         return;
@@ -280,11 +280,16 @@ fn select_all_in_model(displays: &VecModel<DisplayRect>) {
 }
 
 /// Read the current settings out of the window + display model.
-fn settings_from_window(window: &SettingsWindow, displays: &VecModel<DisplayRect>) -> Settings {
+fn settings_from_window(
+    window: &SettingsWindow,
+    displays: &VecModel<DisplayRect>,
+    last_applied: &RefCell<Settings>,
+) -> Settings {
     Settings {
         intensity: index_to_intensity(window.get_intensity()),
         displays: selection_from_model(displays),
         pause_scope: index_to_scope(window.get_pause_scope()),
+        extras: last_applied.borrow().extras.clone(),
     }
 }
 
@@ -297,11 +302,7 @@ fn settings_from_window(window: &SettingsWindow, displays: &VecModel<DisplayRect
 /// (seeded with the settings the engine is already running) and does nothing
 /// when they match, so a redundant Apply/OK is a true no-op: no file write, no
 /// channel send, hence no reconcile/rescan on the engine side.
-fn commit_settings(
-    settings: Settings,
-    last_applied: &RefCell<Settings>,
-    tx: &Sender<Settings>,
-) {
+fn commit_settings(settings: Settings, last_applied: &RefCell<Settings>, tx: &Sender<Settings>) {
     if *last_applied.borrow() == settings {
         return;
     }
@@ -363,7 +364,7 @@ pub fn create(
         let last_applied = last_applied.clone();
         window.on_apply(move || {
             if let Some(window) = weak.upgrade() {
-                let settings = settings_from_window(&window, &displays);
+                let settings = settings_from_window(&window, &displays, &last_applied);
                 commit_settings(settings, &last_applied, &tx);
             }
         });
@@ -378,7 +379,7 @@ pub fn create(
         let last_applied = last_applied.clone();
         window.on_ok(move || {
             if let Some(window) = weak.upgrade() {
-                let settings = settings_from_window(&window, &displays);
+                let settings = settings_from_window(&window, &displays, &last_applied);
                 commit_settings(settings, &last_applied, &tx);
                 let _ = window.hide();
             }

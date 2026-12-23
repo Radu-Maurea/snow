@@ -25,7 +25,6 @@
 //! are readable without Screen Recording or Accessibility access. The lights
 //! ([`lights`]) read the screenshot folder; macOS may ask about that once.
 
-mod art;
 mod dock;
 mod drift;
 mod eco;
@@ -73,6 +72,7 @@ use slint::ComponentHandle;
 use crate::config::{self, Intensity, Settings};
 use crate::geom::{Rect, Vec2};
 use crate::raster::{Bgra, Ground, Painter};
+use crate::art;
 use crate::settings_window::{self, PreviewMonitor};
 use crate::sim::{self, Renderable, SnowField, Window};
 use crate::SettingsWindow;

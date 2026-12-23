@@ -73,13 +73,6 @@ const BULB_STEP: i32 = 34;
 /// Length with nothing on it.
 const SHORT: i32 = 200;
 
-pub const BULB_COLORS: [(u8, u8, u8); 4] = [
-    (255, 72, 66),
-    (255, 196, 60),
-    (70, 214, 110),
-    (84, 156, 255),
-];
-
 struct Card {
     file: PathBuf,
     picture: CFRetained<CGImage>,
@@ -301,7 +294,7 @@ impl Lights {
         );
         if self.sign {
             let (w, h) = (SIGN.width() * 2, SIGN.height() * 2);
-            let sign = raster::sign_sprite(w, h, "CLIPBOARD", &BULB_COLORS);
+            let sign = raster::sign_sprite(w, h, "CLIPBOARD", &raster::BULB_COLORS);
             add(&image_layer(&image(w, h, &sign)), SIGN);
         }
 
@@ -340,7 +333,7 @@ impl Lights {
             if card.clipboard {
                 let tag = Rect::new(r.left + 14, r.bottom - 26, r.right - 14, r.bottom - 7);
                 let (w, h) = (tag.width() * 2, tag.height() * 2);
-                let sign = raster::sign_sprite(w, h, "CLIPBOARD", &BULB_COLORS[1..2]);
+                let sign = raster::sign_sprite(w, h, "CLIPBOARD", &raster::BULB_COLORS[1..2]);
                 add(&image_layer(&image(w, h, &sign)), tag);
             }
             add(&image_layer(&close), close_rect(i, self.sign));

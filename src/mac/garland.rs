@@ -9,12 +9,12 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::CALayer;
 
 use super::art;
-use super::lights::BULB_COLORS;
 use super::season::{self, Season};
 use super::sky::{image, image_layer, overlay_window};
 use super::{show, to_cocoa, without_animation};
-use crate::geom::Rect;
+use crate::geom::{spaced, swag, Rect};
 use crate::raster;
+use crate::raster::BULB_COLORS;
 
 /// What hangs on strings and garlands in this season: bulbs, or eggs, shells and
 /// the like. Each picture is `side` pixels wide.
@@ -26,37 +26,6 @@ pub fn charms(side: i32) -> [CFRetained<CGImage>; 4] {
         };
         image(side, side, &pixels)
     })
-}
-
-/// Points along a garland hanging from `from` to `to`, `sag` deep.
-pub fn swag(from: (f32, f32), to: (f32, f32), sag: f32) -> Vec<(f32, f32)> {
-    const PARTS: i32 = 40;
-    (0..=PARTS)
-        .map(|i| {
-            let t = i as f32 / PARTS as f32;
-            (
-                from.0 + (to.0 - from.0) * t,
-                from.1 + (to.1 - from.1) * t + 4.0 * t * (1.0 - t) * sag,
-            )
-        })
-        .collect()
-}
-
-/// Points `step` apart along `path`, for bulbs, half a step from its start.
-pub fn spaced(path: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
-    let mut until = step / 2.0;
-    let mut points = Vec::new();
-    for pair in path.windows(2) {
-        let (dx, dy) = (pair[1].0 - pair[0].0, pair[1].1 - pair[0].1);
-        let length = dx.hypot(dy);
-        while until <= length {
-            let t = until / length;
-            points.push((pair[0].0 + dx * t, pair[0].1 + dy * t));
-            until += step;
-        }
-        until -= length;
-    }
-    points
 }
 
 /// An open panel of the system.
@@ -157,21 +126,5 @@ impl PanelGarland {
 impl Drop for PanelGarland {
     fn drop(&mut self) {
         self.window.close();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bulbs_are_evenly_spaced_along_the_garland() {
-        let path = swag((0.0, 0.0), (300.0, 0.0), 40.0);
-        let points = spaced(&path, 25.0);
-        assert!((12..=14).contains(&points.len()), "{}", points.len());
-        for pair in points.windows(2) {
-            let gap = (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1);
-            assert!((gap - 25.0).abs() < 1.0, "{gap}");
-        }
     }
 }

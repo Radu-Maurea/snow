@@ -34,17 +34,17 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW,
-    RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
-    GWLP_USERDATA, HCURSOR, HICON, HMENU, HWND_TOPMOST, IDC_ARROW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE,
-    WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CREATE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_SETTINGCHANGE, SPI_SETWORKAREA,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
-    WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, LoadCursorW, RegisterClassW,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT,
+    GWLP_USERDATA, HCURSOR, HICON, HMENU, HWND_TOPMOST, IDC_ARROW, SPI_SETWORKAREA, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNOACTIVATE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CREATE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_NCDESTROY, WM_SETTINGCHANGE, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::monitor::MonitorInfo;
 use crate::render::Renderer;
+use crate::scene::{Look, Scene};
 use crate::sim::{Config, SnowField};
 
 /// Class name for every overlay window (UTF-16, NUL-terminated).
@@ -70,6 +70,8 @@ pub struct WindowState {
     pub monitor: MonitorInfo,
     /// The snow simulation for this monitor (monitor-local pixels).
     pub field: SnowField,
+    /// What else is in the sky.
+    pub scene: Scene,
     /// The renderer bound to this window, created in `WM_CREATE`.
     pub renderer: Option<Renderer>,
     /// Set when the monitor layout changed and the app should re-enumerate.
@@ -93,10 +95,25 @@ impl WindowState {
         Box::new(Self {
             monitor,
             field,
+            scene: Scene::new(
+                (monitor.width(), monitor.height()),
+                monitor.scale,
+                monitor.top_y(),
+            ),
             renderer: None,
             needs_rescan: false,
             hidden: false,
         })
+    }
+
+    /// Show `look` from now on.
+    pub fn set_look(&mut self, look: Look) {
+        if self.scene.set_look(look) {
+            self.field.set_config(look.sim_config());
+            if let Some(renderer) = &mut self.renderer {
+                renderer.set_ground(look.season.ground());
+            }
+        }
     }
 }
 
@@ -187,6 +204,11 @@ pub fn resize_overlay(hwnd: HWND, monitor: MonitorInfo) -> bool {
                 .field
                 .resize(monitor.width() as f32, monitor.height() as f32);
             state.field.set_floor(monitor.floor_y() as f32);
+            state.scene.resize(
+                (monitor.width(), monitor.height()),
+                monitor.scale,
+                monitor.top_y(),
+            );
             if let Some(renderer) = state.renderer.as_mut() {
                 // Keep drawing with the old surface if the new one can't be
                 // allocated; the next successful resize/frame recovers.

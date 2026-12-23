@@ -14,8 +14,10 @@
 //! it. The owner window is a normal hidden window (no timer, no painting), so
 //! it costs nothing while idle. All `unsafe` Win32 calls are localized here.
 
+use crate::config::Extras;
 use crate::icon::ICON_RESOURCE_ID;
-use windows::core::{Result, PCWSTR};
+use crate::season::CHOICES;
+use windows::core::{Result, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
@@ -23,13 +25,13 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, SetForegroundWindow,
-    TrackPopupMenu, MF_CHECKED, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_RIGHTBUTTON,
+    TrackPopupMenu, MF_CHECKED, MF_POPUP, MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN,
+    TPM_RIGHTBUTTON,
 };
 
 /// The `WM_APP`-based message the tray icon posts to its owner window on mouse
 /// interaction. The owner's window procedure watches for this id.
-pub const TRAY_CALLBACK_MSG: u32 =
-    windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
+pub const TRAY_CALLBACK_MSG: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 1;
 
 /// Tray icon id (unique within this app's single icon).
 const TRAY_ICON_ID: u32 = 1;
@@ -40,6 +42,12 @@ pub const CMD_TOGGLE: u32 = 100;
 pub const CMD_QUIT: u32 = 101;
 /// `WM_COMMAND` id for the "Settings..." menu item.
 pub const CMD_SETTINGS: u32 = 102;
+/// `WM_COMMAND` ids for the switches in the menu.
+const CMD_LIGHTS: u32 = 110;
+const CMD_VISITORS: u32 = 111;
+const CMD_RAIN: u32 = 112;
+/// `WM_COMMAND` id for the first of the season [`CHOICES`].
+const CMD_SEASONS: u32 = 200;
 
 /// Owns the notification-area icon for its lifetime and removes it on drop.
 pub struct Tray {
@@ -69,10 +77,7 @@ impl Tray {
             // We deliberately prefer the embedded path so the exe and tray
             // share a single resource.
             let hinstance = GetModuleHandleW(None)?;
-            let hicon = LoadIconW(
-                hinstance,
-                PCWSTR(ICON_RESOURCE_ID as usize as *const u16),
-            )?;
+            let hicon = LoadIconW(hinstance, PCWSTR(ICON_RESOURCE_ID as usize as *const u16))?;
             let mut data = NOTIFYICONDATAW {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: owner,
@@ -91,23 +96,46 @@ impl Tray {
     /// Show the popup menu at the current cursor position. Call this from the
     /// owner's wndproc when it receives [`TRAY_CALLBACK_MSG`] with a click.
     ///
-    /// `running` controls the check mark on the "Toggle snow" item. The chosen
+    /// `running` controls the check mark on the "Toggle snow" item, `extras`
+    /// those of the season and what comes with it. The chosen
     /// command id is delivered to the owner as a normal `WM_COMMAND`, handled by
     /// [`handle_command`].
-    pub fn show_menu(&self, running: bool) {
+    pub fn show_menu(&self, running: bool, extras: &Extras) {
         unsafe {
             let menu = match CreatePopupMenu() {
                 Ok(m) => m,
                 Err(_) => return,
             };
-            let toggle_flags =
-                MF_STRING | if running { MF_CHECKED } else { MF_UNCHECKED };
+            let toggle_flags = MF_STRING | if running { MF_CHECKED } else { MF_UNCHECKED };
             let _ = AppendMenuW(
                 menu,
                 toggle_flags,
                 CMD_TOGGLE as usize,
                 windows::core::w!("Toggle snow"),
             );
+            let checked = |on| MF_STRING | if on { MF_CHECKED } else { MF_UNCHECKED };
+            if let Ok(seasons) = CreatePopupMenu() {
+                let chosen = CHOICES.iter().position(|c| c.2 == extras.season);
+                for (i, (_, label, _)) in CHOICES.iter().enumerate() {
+                    let flags = checked(i == chosen.unwrap_or(0));
+                    let id = CMD_SEASONS as usize + i;
+                    let _ = AppendMenuW(seasons, flags, id, &HSTRING::from(*label));
+                }
+                // Destroyed together with `menu`.
+                let _ = AppendMenuW(
+                    menu,
+                    MF_POPUP,
+                    seasons.0 as usize,
+                    windows::core::w!("Season"),
+                );
+            }
+            for (id, on, label) in [
+                (CMD_LIGHTS, extras.lights, "String of lights"),
+                (CMD_VISITORS, extras.visitors, "Santa and other visitors"),
+                (CMD_RAIN, extras.rain, "Rain in autumn"),
+            ] {
+                let _ = AppendMenuW(menu, checked(on), id as usize, &HSTRING::from(label));
+            }
             // "Settings..." sits between Toggle snow and Quit.
             let _ = AppendMenuW(
                 menu,
@@ -168,6 +196,12 @@ pub enum TrayCommand {
     Toggle,
     /// Open the settings window.
     Settings,
+    /// Follow this one of the season [`CHOICES`].
+    Season(usize),
+    /// Flip whether each of these is shown.
+    Lights,
+    Visitors,
+    Rain,
     /// Quit the app (the caller should `PostQuitMessage`).
     Quit,
     /// Not a tray command id.
@@ -180,6 +214,12 @@ pub fn handle_command(wparam: WPARAM) -> TrayCommand {
         CMD_TOGGLE => TrayCommand::Toggle,
         CMD_SETTINGS => TrayCommand::Settings,
         CMD_QUIT => TrayCommand::Quit,
+        CMD_LIGHTS => TrayCommand::Lights,
+        CMD_VISITORS => TrayCommand::Visitors,
+        CMD_RAIN => TrayCommand::Rain,
+        id if (CMD_SEASONS..CMD_SEASONS + CHOICES.len() as u32).contains(&id) => {
+            TrayCommand::Season((id - CMD_SEASONS) as usize)
+        }
         _ => TrayCommand::Ignored,
     }
 }

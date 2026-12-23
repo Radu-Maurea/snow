@@ -22,9 +22,14 @@
 slint::include_modules!();
 
 // Platform-independent modules (compile on every target).
+mod art;
 mod config;
+mod drift;
 mod geom;
 mod raster;
+#[cfg(any(windows, test))]
+mod scene;
+mod season;
 mod sim;
 
 // Win32-backed modules (type-checked via cross `cargo check`, only built on Windows).

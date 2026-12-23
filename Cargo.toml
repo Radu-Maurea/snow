@@ -53,9 +53,18 @@ windows = { version = "0.58", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Shell",
     "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+    "Win32_Globalization",
     "Win32_System_Threading",
     "Win32_Security",
 ] }
+
+# Reads the picture of Santa's sleigh. Slint already pulls in this version.
+[target.'cfg(windows)'.dependencies.png]
+version = "0.18"
+
+[dev-dependencies]
+png = "0.18"
 
 # macOS front end (src/mac.rs). Slint already pulls in these exact crates; with
 # default features off they add no new ones to the build.
