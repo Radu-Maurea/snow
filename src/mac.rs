@@ -139,6 +139,10 @@ const POWER_CHECK_INTERVAL: Duration = Duration::from_secs(10);
 /// Growing snow is redrawn this often; any other change at once.
 const GROWTH_REDRAW_SECONDS: f32 = 0.45;
 
+/// Buffers that are not on screen are given back after this long without use: each
+/// is as large as the display.
+const SPARE_SECONDS: f32 = 5.0;
+
 /// Above app windows and floating panels, just below the Dock (20) and the menu
 /// bar (24).
 const OVERLAY_LEVEL: isize = NSMainMenuWindowLevel - 5;
@@ -474,7 +478,14 @@ impl Overlay {
         let scene: Scene = (self.field.window_rects().collect(), piles);
         self.since_drawn += dt;
         let only_grows = !scattered && only_grew(&self.drawn, &scene);
-        if scene == self.drawn || (only_grows && self.since_drawn < GROWTH_REDRAW_SECONDS) {
+        if scene == self.drawn {
+            // All has settled: only the last picture, which is on screen, is needed.
+            if self.since_drawn > SPARE_SECONDS {
+                self.surfaces.drain(..self.surfaces.len().saturating_sub(1));
+            }
+            return;
+        }
+        if only_grows && self.since_drawn < GROWTH_REDRAW_SECONDS {
             return;
         }
         // If the window server still holds every buffer, retry next tick.
