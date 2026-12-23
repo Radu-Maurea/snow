@@ -163,7 +163,8 @@ impl Renderer {
         // entries and lives as long as `bitmap`; checked non-null above.
         let buf = unsafe { std::slice::from_raw_parts_mut(self.pixels, self.pixel_count()) };
         self.painter.begin_frame(buf);
-        self.painter.draw(buf, field);
+        self.painter
+            .draw(buf, field.window_rects(), field.renderables());
     }
 
     /// Present the buffer to the layered window via [`UpdateLayeredWindow`].

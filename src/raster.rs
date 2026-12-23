@@ -9,7 +9,7 @@
 #![cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 
 use crate::geom::Rect;
-use crate::sim::{Renderable, SnowField};
+use crate::sim::Renderable;
 
 /// One premultiplied BGRA pixel (little-endian byte order: blue,
 /// green, red, alpha).
@@ -95,13 +95,19 @@ impl Painter {
         self.drawn.clear();
     }
 
-    /// Rasterize every renderable item in `field` into the buffer.
-    pub fn draw(&mut self, buf: &mut [Bgra], field: &SnowField) {
+    /// Rasterize `items` into the buffer, hidden behind `windows` (frontmost
+    /// first) as each item says.
+    pub fn draw(
+        &mut self,
+        buf: &mut [Bgra],
+        windows: impl Iterator<Item = Rect>,
+        items: impl Iterator<Item = Renderable>,
+    ) {
         let (width, height) = (self.width, self.height);
         self.windows.clear();
-        self.windows.extend(field.window_rects());
+        self.windows.extend(windows);
         let all = self.windows.len();
-        for item in field.renderables() {
+        for item in items {
             match item {
                 Renderable::Flake {
                     pos,
@@ -347,6 +353,194 @@ fn draw_crystal(
     }
 }
 
+/// A transparent `width * height` image with `count` flakes of about `radius`
+/// scattered over it, one in eight a crystal. None touches the edges, so the
+/// image tiles.
+#[cfg(target_os = "macos")]
+pub fn flake_sheet(width: i32, height: i32, count: usize, radius: f32) -> Vec<Bgra> {
+    let mut buf = vec![Bgra { b: 0, g: 0, r: 0, a: 0 }; (width * height) as usize];
+    let mut rng = fastrand::Rng::new();
+    let margin = flake_extent(radius * 1.2, true) + 1.0;
+    for _ in 0..count {
+        let x = margin + rng.f32() * (width as f32 - 2.0 * margin);
+        let y = margin + rng.f32() * (height as f32 - 2.0 * margin);
+        let r = radius * (0.8 + rng.f32() * 0.4);
+        if radius > 2.0 && rng.f32() < 0.2 {
+            let angle = rng.f32() * std::f32::consts::PI;
+            draw_crystal(&mut buf, width, height, &[], x, y, flake_extent(r, true), angle);
+        } else {
+            draw_flake(&mut buf, width, height, &[], x, y, r);
+        }
+    }
+    buf
+}
+
+/// A `width * height` image, each pixel as `color_at` its center says: a colour
+/// and its opacity, or nothing.
+#[cfg(target_os = "macos")]
+fn paint(
+    width: i32,
+    height: i32,
+    mut color_at: impl FnMut(f32, f32) -> Option<(Rgb, f32)>,
+) -> Vec<Bgra> {
+    let mut buf = vec![Bgra { b: 0, g: 0, r: 0, a: 0 }; (width * height) as usize];
+    for y in 0..height {
+        for x in 0..width {
+            if let Some((rgb, a)) = color_at(x as f32 + 0.5, y as f32 + 0.5) {
+                blend(&mut buf, width, height, &[], x, y, rgb, a);
+            }
+        }
+    }
+    buf
+}
+
+/// A snowball, lit from the top left, filling 80% of the image.
+#[cfg(target_os = "macos")]
+pub fn ball_sprite(size: i32) -> Vec<Bgra> {
+    let (c, r) = (size as f32 / 2.0, size as f32 * 0.4);
+    paint(size, size, |x, y| {
+        let (dx, dy) = ((x - c) / r, (y - c) / r);
+        // A slightly lumpy outline.
+        let lumps = 1.0 + 0.03 * (dy.atan2(dx) * 7.0).sin();
+        let edge = (lumps - dx.hypot(dy)) * r;
+        let shade = smoothstep(0.2, 1.7, (dx + 0.4).hypot(dy + 0.5));
+        let grain = 0.04 * (x * 1.7).sin() * (y * 1.3).cos();
+        let deep = Rgb(150.0, 175.0, 215.0);
+        (edge > 0.0).then(|| (SNOW_WHITE.lerp(deep, (shade + grain).clamp(0.0, 1.0)), edge.min(1.0)))
+    })
+}
+
+/// What a snowball leaves on a window: a blot with drops around it.
+#[cfg(target_os = "macos")]
+pub fn splat_sprite(size: i32) -> Vec<Bgra> {
+    let (c, r) = (size as f32 / 2.0, size as f32 * 0.24);
+    let drops: Vec<(f32, f32, f32)> = (0..11)
+        .map(|i| {
+            let (sin, cos) = (i as f32 * 2.4).sin_cos();
+            let d = r * (1.15 + 0.6 * ((i * 7 % 11) as f32 / 11.0));
+            (c + cos * d, c + sin * d, r * (0.12 + 0.02 * (i % 5) as f32))
+        })
+        .collect();
+    paint(size, size, |x, y| {
+        let (dx, dy) = (x - c, y - c);
+        let a = dy.atan2(dx);
+        let outline = r * (1.0 + 0.16 * (a * 5.0).sin() + 0.1 * (a * 8.0 + 1.0).sin());
+        let edge = drops
+            .iter()
+            .map(|&(px, py, pr)| pr - (x - px).hypot(y - py))
+            .fold(outline - dx.hypot(dy), f32::max);
+        let rgb = SNOW_WHITE.lerp(PILE_SHADE, smoothstep(-r, r, dy));
+        (edge > 0.0).then(|| (rgb, 0.92 * (edge / 2.0).min(1.0)))
+    })
+}
+
+/// A wrapped present in the given colour, with a gold ribbon.
+#[cfg(target_os = "macos")]
+pub fn present_sprite(size: i32, (r, g, b): (u8, u8, u8)) -> Vec<Bgra> {
+    let s = size as f32;
+    paint(size, size, |x, y| {
+        let ribbon = (x - s / 2.0).abs() < s * 0.1 || (y - s / 2.0).abs() < s * 0.1;
+        let rgb = if ribbon {
+            Rgb(242.0, 193.0, 78.0)
+        } else {
+            Rgb(r as f32, g as f32, b as f32)
+        };
+        Some((rgb, 1.0))
+    })
+}
+
+/// The wire of a string of lights, `x_at(y)` across.
+#[cfg(target_os = "macos")]
+pub fn wire_sprite(width: i32, height: i32, x_at: impl Fn(f32) -> f32) -> Vec<Bgra> {
+    paint(width, height, |x, y| {
+        let edge = 1.3 - (x - x_at(y)).abs();
+        (edge > 0.0).then_some((Rgb(28.0, 74.0, 48.0), edge.min(1.0)))
+    })
+}
+
+/// A lit bulb with its glow and socket.
+#[cfg(target_os = "macos")]
+pub fn bulb_sprite(size: i32, (r, g, b): (u8, u8, u8)) -> Vec<Bgra> {
+    let c = size as f32 / 2.0;
+    let color = Rgb(r as f32, g as f32, b as f32);
+    paint(size, size, |x, y| {
+        let (dx, dy) = ((x - c) / c, (y - c) / c);
+        if dx.abs() < 0.17 && (-0.5..-0.28).contains(&dy) {
+            return Some((Rgb(28.0, 74.0, 48.0), 1.0));
+        }
+        let glass = (dx / 0.3).hypot(dy / 0.36);
+        if glass < 1.0 {
+            let shine = 1.0 - smoothstep(0.0, 0.3, (dx + 0.08).hypot(dy + 0.1));
+            return Some((color.lerp(Rgb(255.0, 255.0, 255.0), 0.25 + 0.65 * shine), 1.0));
+        }
+        let glow = 1.0 - smoothstep(0.3, 1.0, dx.hypot(dy));
+        (glow > 0.0).then_some((color, 0.5 * glow * glow))
+    })
+}
+
+/// The button that takes a picture off the string.
+#[cfg(target_os = "macos")]
+pub fn close_sprite(size: i32) -> Vec<Bgra> {
+    let c = size as f32 / 2.0;
+    paint(size, size, |x, y| {
+        let (dx, dy) = ((x - c).abs(), (y - c).abs());
+        let edge = c * 0.88 - dx.hypot(dy);
+        let cross = dx.max(dy) < c * 0.36 && (dx - dy).abs() < c * 0.16;
+        let rgb = if cross { Rgb(255.0, 255.0, 255.0) } else { Rgb(40.0, 44.0, 52.0) };
+        (edge > 0.0).then(|| (rgb, 0.92 * edge.min(1.0)))
+    })
+}
+
+/// A dark board with `text` spelled in small lights of the given colours.
+/// Knows only the letters of CLIPBOARD.
+#[cfg(target_os = "macos")]
+pub fn sign_sprite(width: i32, height: i32, text: &str, colors: &[(u8, u8, u8)]) -> Vec<Bgra> {
+    /// Rows from the top, five dots each, the leftmost in the highest bit.
+    fn dots(letter: char) -> [u8; 7] {
+        match letter {
+            'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+            'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+            'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+            'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+            'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+            'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+            'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+            'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+            'D' => [0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110],
+            _ => [0; 7],
+        }
+    }
+    let letters: Vec<[u8; 7]> = text.chars().map(dots).collect();
+    let (w, h) = (width as f32, height as f32);
+    let columns = letters.len() as f32 * 6.0 - 1.0;
+    let pitch = ((w - h * 0.3) / columns).min(h * 0.72 / 7.0);
+    let (left, top) = ((w - columns * pitch) / 2.0, (h - 7.0 * pitch) / 2.0);
+    let corner = h * 0.25;
+    paint(width, height, |x, y| {
+        let (dx, dy) = (
+            (corner - x).max(x - (w - corner)).max(0.0),
+            (corner - y).max(y - (h - corner)).max(0.0),
+        );
+        let edge = corner - dx.hypot(dy);
+        if edge <= 0.0 {
+            return None;
+        }
+        let board = Rgb(24.0, 27.0, 36.0);
+        let (col, row) = ((x - left) / pitch, (y - top) / pitch);
+        if col < 0.0 || row < 0.0 || row >= 7.0 || col >= columns {
+            return Some((board, 0.9 * edge.min(1.0)));
+        }
+        let (letter, dot) = (col as usize / 6, col as usize % 6);
+        if dot == 5 || letters[letter][row as usize] >> (4 - dot) & 1 == 0 {
+            return Some((board, 0.9));
+        }
+        let (r, g, b) = colors[letter % colors.len()];
+        let off = (col.fract() - 0.5).hypot(row.fract() - 0.5);
+        let color = Rgb(r as f32, g as f32, b as f32).lerp(Rgb(255.0, 255.0, 255.0), 0.3);
+        Some((board.lerp(color, 1.0 - smoothstep(0.32, 0.62, off)), 0.95))
+    })
+}
+
 /// Peak amplitude, in pixels, of the gentle per-column surface unevenness added
 /// to a pile crest. Deliberately sub-pixel-ish (about one pixel) so the dusting
 /// still reads as a smooth, thin surface rather than a noisy snowbank. Set to
@@ -527,7 +721,7 @@ fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sim::Config;
+    use crate::sim::{Config, SnowField};
 
     #[test]
     fn frame_draws_snow_and_next_begin_clears_it() {
@@ -542,7 +736,7 @@ mod tests {
         let mut painter = Painter::new(w, h);
         painter.begin_frame(&mut buf);
         assert!(buf.iter().all(|p| p.a == 0));
-        painter.draw(&mut buf, &field);
+        painter.draw(&mut buf, field.window_rects(), field.renderables());
         assert!(buf.iter().any(|p| p.a > 200));
         // Premultiplied: no channel may exceed alpha.
         assert!(buf.iter().all(|p| p.b.max(p.g).max(p.r) <= p.a));
@@ -565,7 +759,7 @@ mod tests {
             for _ in 0..600 {
                 field.step(1.0 / 60.0);
                 painter.begin_frame(&mut buf);
-                painter.draw(&mut buf, &field);
+                painter.draw(&mut buf, field.window_rects(), field.renderables());
             }
         }
     }
@@ -580,7 +774,7 @@ mod tests {
             field.step(1.0 / 60.0);
         }
         let mut buf = vec![Bgra { b: 0, g: 0, r: 0, a: 0 }; (w * h) as usize];
-        Painter::new(w, h).draw(&mut buf, &field);
+        Painter::new(w, h).draw(&mut buf, field.window_rects(), field.renderables());
         // Lowest snowy row of each column, against the window's outline there.
         let snow_bottom = |x: i32| {
             (0..rect.bottom - 20)

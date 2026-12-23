@@ -124,6 +124,10 @@ pub struct Config {
     pub base_growth_delay: f32,
     /// Sideways speed (pixels/second) of snow shaken off a window.
     pub shake_strength: f32,
+    /// Whether the falling flakes are simulated one by one. If not, the front end
+    /// draws the snowfall itself: `density` only says whether it snows, piles
+    /// grow evenly, and the only flakes here are loose snow.
+    pub simulate_snowfall: bool,
 }
 
 impl Default for Config {
@@ -138,6 +142,7 @@ impl Default for Config {
             growth_rate: DEFAULT_GROWTH_RATE,
             base_growth_delay: DEFAULT_BASE_GROWTH_DELAY,
             shake_strength: DEFAULT_SHAKE_STRENGTH,
+            simulate_snowfall: true,
         }
     }
 }
@@ -383,6 +388,11 @@ impl SnowField {
     /// hook the Windows live-apply path pushes `Settings::to_sim_config()` into.
     pub fn set_config(&mut self, cfg: Config) {
         self.cfg = cfg;
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn config(&self) -> &Config {
+        &self.cfg
     }
 
     /// Set the desktop floor (monitor-local y), e.g. the top of the taskbar.
@@ -668,7 +678,9 @@ impl SnowField {
         }
         self.time += dt;
         self.snowing = self.cfg.density > 0;
-        self.maintain_density();
+        if self.cfg.simulate_snowfall {
+            self.maintain_density();
+        }
 
         let floor = self.floor;
         let wind = self.cfg.wind;
@@ -676,7 +688,7 @@ impl SnowField {
         let width = self.width;
         let ground = &self.ground;
         let falling_in_bucket = &mut self.falling_in_bucket;
-        falling_in_bucket.fill(false);
+        falling_in_bucket.fill(!self.cfg.simulate_snowfall);
 
         // Flakes fall behind windows all the way to the floor (raised by the
         // snow already there), where they are retired.
@@ -820,6 +832,58 @@ impl SnowField {
                 self.push_debris(&mut debris, pos, Vec2::new(vel.x + jitter.x, vel.y + jitter.y), radius);
             }
         }
+    }
+
+    /// The visible piles whose snow comes within `radius` of `p`: the window
+    /// (`None` for the floor) and bucket of each.
+    #[cfg(target_os = "macos")]
+    fn piles_near(&self, p: Vec2, radius: f32) -> impl Iterator<Item = (Option<usize>, usize)> + '_ {
+        let near = move |x: f32, base: f32, h: f32| {
+            let dy = p.y.clamp(base - h, base) - p.y;
+            h >= MIN_KNOCK_PX && (x - p.x).hypot(dy) <= radius
+        };
+        let all = self.windows.len();
+        let ground = (0..self.ground.len()).filter_map(move |b| {
+            let (x, h) = ((b as f32 + 0.5) * BUCKET_PX, self.ground[b]);
+            (near(x, self.floor, h) && !self.covered_by_front(all, x, self.floor - h - 0.5))
+                .then_some((None, b))
+        });
+        let windows = self.windows.iter().enumerate().flat_map(move |(i, w)| {
+            (0..w.piles.len()).filter_map(move |k| {
+                let x = w.bucket_center_x(k);
+                (near(x, w.rect.top as f32, w.piles[k]) && self.top_visible(i, x))
+                    .then_some((Some(i), k))
+            })
+        });
+        ground.chain(windows)
+    }
+
+    /// Whether there is settled snow within `radius` of `p`.
+    #[cfg(target_os = "macos")]
+    pub fn has_snow_near(&self, p: Vec2, radius: f32) -> bool {
+        self.piles_near(p, radius).next().is_some()
+    }
+
+    /// Pick up the settled snow within `radius` of `p`. Returns how much, as an
+    /// area in square pixels.
+    #[cfg(target_os = "macos")]
+    pub fn gather(&mut self, p: Vec2, radius: f32) -> f32 {
+        let near: Vec<_> = self.piles_near(p, radius).collect();
+        near.into_iter()
+            .map(|(window, k)| {
+                let pile = match window {
+                    Some(i) => &mut self.windows[i].piles[k],
+                    None => &mut self.ground[k],
+                };
+                std::mem::take(pile) * BUCKET_PX
+            })
+            .sum()
+    }
+
+    /// Width, and height of the floor.
+    #[cfg(target_os = "macos")]
+    pub fn size(&self) -> (f32, f32) {
+        (self.width, self.floor)
     }
 
     /// Everything to draw, in monitor-local pixels: falling flakes, then the

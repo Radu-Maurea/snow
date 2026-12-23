@@ -6,8 +6,13 @@
 //!
 //! * **One thread, one loop.** AppKit and Slint must both run on the main
 //!   thread, so Slint's event loop is the app's loop: a [`slint::Timer`] ticks
-//!   the snow, and the settings window lives in the same loop. The timer is
-//!   stopped while paused, so the app is then idle.
+//!   the snow, and the settings window lives in the same loop.
+//! * **Nothing is drawn per frame.** The snowfall is ready-made pictures that
+//!   get moved, behind the app windows ([`sky`]). The overlay above the windows
+//!   holds only settled snow and is redrawn only when that changes.
+//! * **Few frames.** [`FRAME_INTERVAL`] normally, [`DRAG_INTERVAL`] only while a mouse
+//!   button is down, [`RESCAN_INTERVAL`] while windows hide the sky, and none
+//!   while everything is off.
 //! * **The Dock is not the floor.** The overlay sits above app windows but below
 //!   the Dock and menu bar. Snow lands on the bottom edge of the screen, behind
 //!   the Dock (which spans only part of the width, unlike the taskbar).
@@ -15,8 +20,15 @@
 //!   as `CGWindowList` reports them. AppKit's bottom-left ones are flipped by
 //!   [`from_cocoa`].
 //!
-//! None of this needs a privacy permission: window bounds and the cursor
-//! position are readable without Screen Recording or Accessibility access.
+//! The snow needs no privacy permission: window bounds and the cursor position
+//! are readable without Screen Recording or Accessibility access. The lights
+//! ([`lights`]) read the screenshot folder; macOS may ask about that once.
+
+mod lights;
+mod prefs;
+mod sky;
+mod sleigh;
+mod snowballs;
 
 use std::cell::RefCell;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -24,12 +36,11 @@ use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObject};
-use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
+use objc2::{define_class, msg_send, sel, AnyThread, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSColor,
-    NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSImage, NSMainMenuWindowLevel, NSMenu,
-    NSMenuItem, NSScreen, NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSWindow,
-    NSWindowCollectionBehavior, NSWindowStyleMask,
+    NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn,
+    NSEvent, NSEventModifierFlags, NSImage, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSScreen,
+    NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSWindow,
 };
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 use objc2_foundation::{
@@ -40,17 +51,27 @@ use objc2_io_surface::{
     IOSurfacePropertyKeyBytesPerRow, IOSurfacePropertyKeyHeight, IOSurfacePropertyKeyPixelFormat,
     IOSurfacePropertyKeyWidth,
 };
+use objc2_quartz_core::{CALayer, CATransaction};
 use slint::ComponentHandle;
 
 use crate::config::{self, Settings};
 use crate::geom::{Rect, Vec2};
 use crate::raster::{Bgra, Painter};
 use crate::settings_window::{self, PreviewMonitor};
-use crate::sim::{SnowField, Window};
+use crate::sim::{self, Renderable, SnowField, Window};
 use crate::SettingsWindow;
+use lights::Lights;
+use prefs::Feature;
+use sky::Sky;
+use snowballs::{Mouse, Snowballs};
 
-/// Time between frames, for about 60 per second.
-const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Time between ticks while a window may be being dragged: 60 per second, so
+/// its snow keeps up.
+const DRAG_INTERVAL: Duration = Duration::from_millis(16);
+
+/// Time between frames of falling snow, a whole number of 60 Hz refreshes. The
+/// window server's work is proportional to the rate, and snow is slow.
+const FRAME_INTERVAL: Duration = Duration::from_millis(50);
 
 /// How often windows and displays are re-read. While a mouse button is down
 /// windows are re-read every frame, so snow follows a dragged window.
@@ -71,8 +92,9 @@ const CURSOR_CENTER: (f32, f32) = (4.0, 7.0);
 /// Outward push on scattered snow, in points per second, as on Windows.
 const CURSOR_STRENGTH: f32 = 75.0;
 
-/// Buffers per overlay: one on screen, one queued, one free to draw into.
-const SURFACE_COUNT: usize = 3;
+/// Most buffers per overlay: one on screen, one queued, one free to draw into.
+/// Made as needed; settled snow usually gets by with two.
+const MAX_SURFACES: usize = 3;
 
 /// A display, in global top-left points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -124,7 +146,7 @@ impl Surface {
         })
     }
 
-    fn draw(&mut self, field: &SnowField) {
+    fn draw(&mut self, windows: &[Rect], piles: &[Renderable]) {
         let len = (self.io.bytesPerRow() / 4 * self.io.height()) as usize;
         self.io
             .lockWithOptions_seed(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
@@ -133,86 +155,74 @@ impl Surface {
             std::slice::from_raw_parts_mut(self.io.baseAddress().as_ptr().cast::<Bgra>(), len)
         };
         self.painter.begin_frame(buf);
-        self.painter.draw(buf, field);
+        self.painter
+            .draw(buf, windows.iter().copied(), piles.iter().copied());
         self.io
             .unlockWithOptions_seed(IOSurfaceLockOptions::empty(), std::ptr::null_mut());
     }
 }
 
-/// The transparent, click-through window over one display, and its snow.
+/// The snow on one display: settled snow in a window above the app windows, and
+/// the falling snow behind them.
 struct Overlay {
     monitor: Monitor,
     window: Retained<NSWindow>,
+    /// Shows the newest of `surfaces`.
+    piles: Retained<CALayer>,
     /// Oldest first; the last one is on screen.
     surfaces: Vec<Surface>,
+    /// What the surface on screen shows: windows and piles.
+    drawn: (Vec<Rect>, Vec<Renderable>),
+    sky: Sky,
+    /// Whether any of the sky shows between the windows.
+    sky_shows: bool,
     field: SnowField,
+    snowballs: Snowballs,
+    /// Whether clicks on this display come to us instead of the windows below.
+    captures_mouse: bool,
     visible: bool,
 }
 
 impl Overlay {
-    fn new(mtm: MainThreadMarker, monitor: Monitor, primary_height: f64, cfg: crate::sim::Config) -> Self {
-        // SAFETY: a plain designated initializer; `setReleasedWhenClosed(false)`
-        // leaves ownership with the `Retained`.
-        let window = unsafe {
-            let window = NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                NSRect::ZERO,
-                NSWindowStyleMask::Borderless,
-                NSBackingStoreType::Buffered,
-                false,
-            );
-            window.setReleasedWhenClosed(false);
-            window
-        };
-        window.setOpaque(false);
-        window.setBackgroundColor(Some(&NSColor::clearColor()));
-        window.setHasShadow(false);
-        window.setIgnoresMouseEvents(true);
-        window.setCanHide(false);
-        window.setLevel(OVERLAY_LEVEL);
-        window.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::Stationary
-                | NSWindowCollectionBehavior::IgnoresCycle,
-        );
-        if let Some(view) = window.contentView() {
-            view.setWantsLayer(true);
+    fn new(mtm: MainThreadMarker, monitor: Monitor, primary_height: f64, cfg: sim::Config) -> Self {
+        let window = sky::overlay_window(mtm, OVERLAY_LEVEL);
+        let piles = CALayer::new();
+        if let Some(root) = window.contentView().and_then(|v| v.layer()) {
+            root.addSublayer(&piles);
         }
         let (w, h) = (monitor.bounds.width(), monitor.bounds.height());
         let mut overlay = Self {
             monitor,
             window,
+            piles,
             surfaces: Vec::new(),
+            drawn: Default::default(),
+            sky: Sky::new(mtm),
+            sky_shows: true,
             field: SnowField::new(w as f32, h as f32, cfg),
+            snowballs: Snowballs::default(),
+            captures_mouse: false,
             visible: false,
         };
-        overlay.place(monitor, primary_height);
+        overlay.place(monitor, primary_height, &cfg);
         overlay
     }
 
-    /// Fit the window, buffers and field to `monitor`, keeping settled snow.
-    fn place(&mut self, monitor: Monitor, primary_height: f64) {
+    /// Fit the windows, buffers and field to `monitor`, keeping settled snow.
+    fn place(&mut self, monitor: Monitor, primary_height: f64, cfg: &sim::Config) {
         let (w, h) = (monitor.bounds.width(), monitor.bounds.height());
+        let frame = to_cocoa(monitor.bounds, primary_height);
         self.monitor = monitor;
-        self.window
-            .setFrame_display(to_cocoa(monitor.bounds, primary_height), false);
+        self.window.setFrame_display(frame, false);
+        self.sky.place(frame, cfg);
         self.field.resize(w as f32, h as f32);
-        // shortcut: one pixel per point, scaled up on Retina. It costs a quarter
-        // of the drawing and snow is soft anyway; draw at backingScaleFactor if
-        // crystals must be razor sharp.
-        //
-        // Rows are padded to 16 pixels, the alignment IOSurface needs; the layer
-        // shows only the first `w` columns.
-        let padded = (w + 15) / 16 * 16;
-        self.surfaces = (0..SURFACE_COUNT)
-            .filter_map(|_| Surface::new(padded, h))
-            .collect();
-        if let Some(layer) = self.window.contentView().and_then(|v| v.layer()) {
-            layer.setContentsRect(NSRect::new(
-                NSPoint::ZERO,
-                NSSize::new(w as f64 / padded as f64, 1.0),
-            ));
-        }
+        self.surfaces.clear();
+        self.drawn = Default::default();
+        self.piles.setFrame(NSRect::new(NSPoint::ZERO, frame.size));
+        self.piles.setContentsRect(NSRect::new(
+            NSPoint::ZERO,
+            NSSize::new(w as f64 / padded_width(w) as f64, 1.0),
+        ));
     }
 
     fn set_visible(&mut self, visible: bool) {
@@ -220,38 +230,155 @@ impl Overlay {
             return;
         }
         self.visible = visible;
-        if visible {
-            self.window.orderFrontRegardless();
-        } else {
-            self.window.orderOut(None);
+        show(&self.window, visible);
+        show(&self.sky.window, visible && self.sky_shows);
+    }
+
+    /// Fit the sky to the part of it that `windows` leave open.
+    fn trim_sky(&mut self, windows: &[Window]) {
+        let bounds = self.monitor.bounds;
+        let local = windows_on(windows, bounds);
+        let area = uncovered_area(bounds, &local);
+        // Slivers beside the menu bar and Dock alone are not worth compositing
+        // the screen for.
+        let mut work = self.monitor.work_area;
+        work = Rect::new(
+            work.left - bounds.left,
+            work.top - bounds.top,
+            work.right - bounds.left,
+            work.bottom - bounds.top,
+        );
+        let shows = !local.iter().any(|w| contains(w.rect, work)) && area.width() > 0;
+        without_animation(|| self.sky.show_only(area));
+        if shows != self.sky_shows {
+            self.sky_shows = shows;
+            show(&self.sky.window, self.visible && shows);
         }
     }
 
-    /// Advance the snow by `dt` seconds and put the new frame on screen.
-    /// `cursor_path` holds the points the cursor passed since the last frame.
-    fn advance(&mut self, windows: &[Window], cursor_path: &[(f32, f32)], dt: f32) {
+    /// Whether anything needs smooth motion right now.
+    fn busy(&self) -> bool {
+        self.visible && self.snowballs.busy()
+    }
+
+    /// Advance the snow by `dt` seconds and show what changed. `cursor_path`
+    /// holds the points the cursor passed since the last tick.
+    fn advance(&mut self, windows: &[Window], cursor_path: &[(f32, f32)], input: Input, dt: f32) {
         let b = self.monitor.bounds;
-        self.field.set_windows(&windows_on(windows, b));
-        for &(x, y) in cursor_path.iter().filter(|p| b.contains(p.0, p.1)) {
-            let local = Vec2::new(x - b.left as f32, y - b.top as f32);
-            self.field
-                .apply_cursor(local, CURSOR_RADIUS, CURSOR_STRENGTH);
+        let windows = windows_on(windows, b);
+        self.field.set_windows(&windows);
+        let path: Vec<Vec2> = cursor_path
+            .iter()
+            .filter(|p| b.contains(p.0, p.1))
+            .map(|&(x, y)| Vec2::new(x - b.left as f32, y - b.top as f32))
+            .collect();
+        let mouse = Mouse {
+            path: &path,
+            pressed: input.pressed,
+            option: input.option,
+        };
+        without_animation(|| {
+            if let Some(root) = self.window.contentView().and_then(|v| v.layer()) {
+                self.snowballs.advance(
+                    &root,
+                    b.height() as f32,
+                    &mouse,
+                    self.captures_mouse,
+                    &windows,
+                    &mut self.field,
+                    |p| self.sky.hit_sleigh(p),
+                    dt,
+                );
+            }
+        });
+        let capture = self.snowballs.wants_mouse(&mouse, &self.field);
+        if capture != self.captures_mouse {
+            self.captures_mouse = capture;
+            self.window.setIgnoresMouseEvents(!capture);
+        }
+        // Option means picking snow up, not pushing it away.
+        if !input.option && !self.snowballs.busy() {
+            for &p in &path {
+                self.field.apply_cursor(p, CURSOR_RADIUS, CURSOR_STRENGTH);
+            }
         }
         self.field.step(dt);
 
-        // Never draw into a buffer the window server is still showing; if all
-        // are busy, skip presenting this frame.
-        let Some(free) = self.surfaces.iter().position(|s| !s.io.isInUse()) else {
-            return;
-        };
-        let mut surface = self.surfaces.remove(free);
-        surface.draw(&self.field);
-        if let Some(layer) = self.window.contentView().and_then(|v| v.layer()) {
-            // SAFETY: an IOSurface is a documented `contents` type.
-            unsafe { layer.setContents(Some(&surface.io)) };
+        let mut loose = Vec::new();
+        let mut piles = Vec::new();
+        for item in self.field.renderables() {
+            match item {
+                Renderable::Flake { pos, .. } => loose.push(pos),
+                Renderable::Pile { .. } => piles.push(item),
+            }
         }
-        self.surfaces.push(surface);
+        let wind = self.field.config().wind;
+        if self.sky_shows {
+            without_animation(|| self.sky.advance(dt, wind, input.santa, loose.into_iter()));
+        }
+
+        let scene = (self.field.window_rects().collect(), piles);
+        if scene == self.drawn {
+            return;
+        }
+        // If the window server still holds every buffer, retry next tick.
+        if let Some(mut surface) = self.free_surface() {
+            surface.draw(&scene.0, &scene.1);
+            // SAFETY: an IOSurface is a documented `contents` type.
+            without_animation(|| unsafe { self.piles.setContents(Some(&surface.io)) });
+            self.surfaces.push(surface);
+            self.drawn = scene;
+        }
     }
+
+    /// Take a buffer the window server is not showing, or make one.
+    fn free_surface(&mut self) -> Option<Surface> {
+        if let Some(free) = self.surfaces.iter().position(|s| !s.io.isInUse()) {
+            return Some(self.surfaces.remove(free));
+        }
+        if self.surfaces.len() >= MAX_SURFACES {
+            return None;
+        }
+        let b = self.monitor.bounds;
+        Surface::new(padded_width(b.width()), b.height())
+    }
+}
+
+/// What the user does and wants, for one tick.
+#[derive(Clone, Copy)]
+struct Input {
+    /// A mouse button is down.
+    pressed: bool,
+    /// Option is held to make snowballs.
+    option: bool,
+    /// Santa may fly.
+    santa: bool,
+}
+
+fn show(window: &NSWindow, visible: bool) {
+    if visible {
+        window.orderFrontRegardless();
+    } else {
+        window.orderOut(None);
+    }
+}
+
+/// `width` padded to the row alignment IOSurface needs. The layer shows only the
+/// first `width` columns.
+//
+// shortcut: one pixel per point, scaled up on Retina. It takes a quarter of the
+// memory and drawing, and settled snow is soft anyway; draw at
+// backingScaleFactor if it must be razor sharp.
+fn padded_width(width: i32) -> i32 {
+    (width + 15) / 16 * 16
+}
+
+/// Change layers at once instead of with Core Animation's default fade.
+fn without_animation(change: impl FnOnce()) {
+    CATransaction::begin();
+    CATransaction::setDisableActions(true);
+    change();
+    CATransaction::commit();
 }
 
 impl Drop for Overlay {
@@ -274,9 +401,16 @@ struct App {
     windows: Vec<Window>,
     cursor: (f32, f32),
     timer: slint::Timer,
-    last_frame: Instant,
+    last_tick: Instant,
     last_scan: Option<Instant>,
     toggle_item: Retained<NSMenuItem>,
+    /// The switches in the menu, in the order of [`Feature::ALL`].
+    feature_items: Vec<Retained<NSMenuItem>>,
+    snowing: bool,
+    /// What is allowed by the switches, combined with the mouse in `tick`.
+    options: Input,
+    /// Present while switched on.
+    lights: Option<Lights>,
     /// Kept alive: dropping it removes the menu bar icon.
     _status_item: Retained<NSStatusItem>,
     /// Kept alive: menu items do not retain their target.
@@ -307,6 +441,14 @@ define_class!(
         #[unsafe(method(toggleSnow:))]
         fn toggle_snow(&self, _sender: Option<&AnyObject>) {
             with_app(App::toggle);
+        }
+
+        #[unsafe(method(toggleFeature:))]
+        fn toggle_feature(&self, sender: &NSMenuItem) {
+            if let Some(&feature) = Feature::ALL.get(sender.tag() as usize) {
+                feature.set_enabled(!feature.enabled());
+                with_app(App::apply_features);
+            }
         }
 
         #[unsafe(method(openSettings:))]
@@ -343,6 +485,7 @@ pub fn run() -> Result<(), slint::PlatformError> {
     slint::run_event_loop_until_quit()?;
     // Close the overlays while AppKit is still alive.
     APP.with(|app| app.borrow_mut().take());
+    prefs::hide_system_thumbnail(false);
     Ok(())
 }
 
@@ -367,17 +510,34 @@ impl App {
             item
         };
         let toggle_item = item("Toggle snow", sel!(toggleSnow:), "");
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        let feature_items = (0..)
+            .zip(Feature::ALL)
+            .map(|(i, feature)| {
+                let item = item(feature.title(), sel!(toggleFeature:), "");
+                item.setTag(i);
+                item
+            })
+            .collect();
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
         item("Settings…", sel!(openSettings:), ",");
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         item("Quit", sel!(quitSnow:), "q");
 
-        let status_item = NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
+        let status_item =
+            NSStatusBar::systemStatusBar().statusItemWithLength(NSSquareStatusItemLength);
         if let Some(button) = status_item.button(mtm) {
-            let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                ns_string!("snowflake"),
-                Some(ns_string!("snow")),
-            );
-            button.setImage(icon.as_deref());
+            // Symbols came with macOS 11.
+            let symbol = sel!(imageWithSystemSymbolName:accessibilityDescription:);
+            if NSImage::class().class_method(symbol).is_some() {
+                let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    ns_string!("snowflake"),
+                    Some(ns_string!("snow")),
+                );
+                button.setImage(icon.as_deref());
+            } else {
+                button.setTitle(ns_string!("❄"));
+            }
         }
         status_item.setMenu(Some(&menu));
 
@@ -392,9 +552,17 @@ impl App {
             windows: Vec::new(),
             cursor: (0.0, 0.0),
             timer: slint::Timer::default(),
-            last_frame: Instant::now(),
+            last_tick: Instant::now(),
             last_scan: None,
             toggle_item,
+            feature_items,
+            snowing: true,
+            options: Input {
+                pressed: false,
+                option: false,
+                santa: false,
+            },
+            lights: None,
             _status_item: status_item,
             _menu_target: target,
         }
@@ -403,38 +571,65 @@ impl App {
     fn start(&mut self) {
         // Force a scan, and do not simulate the time spent paused.
         self.last_scan = None;
-        self.last_frame = Instant::now();
-        self.timer
-            .start(slint::TimerMode::Repeated, FRAME_INTERVAL, || {
-                with_app(App::tick)
-            });
-        self.toggle_item.setState(NSControlStateValueOn);
+        self.last_tick = Instant::now();
+        self.apply_features();
     }
 
     fn toggle(&mut self) {
-        if !self.timer.running() {
-            self.start();
-            return;
-        }
-        self.timer.stop();
-        self.toggle_item.setState(NSControlStateValueOff);
+        self.snowing = !self.snowing;
         for overlay in &mut self.overlays {
             overlay.set_visible(false);
         }
+        self.start();
     }
 
-    /// One frame.
+    /// Match everything to the switches in the menu.
+    fn apply_features(&mut self) {
+        let state = |on| {
+            if on {
+                NSControlStateValueOn
+            } else {
+                NSControlStateValueOff
+            }
+        };
+        self.toggle_item.setState(state(self.snowing));
+        for (item, feature) in self.feature_items.iter().zip(Feature::ALL) {
+            item.setState(state(feature.enabled()));
+        }
+        let lights = Feature::Lights.enabled();
+        if lights != self.lights.is_some() {
+            self.lights = lights.then(|| Lights::new(self.mtm));
+        }
+        prefs::hide_system_thumbnail(lights && Feature::DirectScreenshots.enabled());
+        self.options = Input {
+            pressed: false,
+            option: Feature::Snowballs.enabled(),
+            santa: Feature::Sleigh.enabled(),
+        };
+        if !(self.snowing || lights) {
+            self.timer.stop();
+        } else if !self.timer.running() {
+            self.timer
+                .start(slint::TimerMode::Repeated, FRAME_INTERVAL, || {
+                    with_app(App::tick)
+                });
+        }
+    }
+
     fn tick(&mut self) {
         let now = Instant::now();
-        let dt = (now - self.last_frame).as_secs_f32().min(0.1);
-        self.last_frame = now;
+        let dt = (now - self.last_tick).as_secs_f32().min(0.15);
+        self.last_tick = now;
 
         if let Some(settings) = self.settings_rx.try_iter().last() {
             self.settings = settings;
             self.reconcile_overlays();
-            let cfg = self.settings.to_sim_config();
+            let cfg = self.sim_config();
+            let primary_height = primary_height(self.mtm);
             for overlay in &mut self.overlays {
                 overlay.field.set_config(cfg);
+                let frame = to_cocoa(overlay.monitor.bounds, primary_height);
+                overlay.sky.place(frame, &cfg);
             }
         }
 
@@ -448,8 +643,12 @@ impl App {
                 self.reconcile_overlays();
             }
         }
-        if rescan || NSEvent::pressedMouseButtons() != 0 {
+        let dragging = self.snowing && NSEvent::pressedMouseButtons() != 0;
+        if self.snowing && (rescan || dragging) {
             self.windows = enumerate_windows();
+            for overlay in &mut self.overlays {
+                overlay.trim_sky(&self.windows);
+            }
         }
 
         let mouse = NSEvent::mouseLocation();
@@ -458,6 +657,7 @@ impl App {
             (primary_height(self.mtm) - mouse.y) as f32 + CURSOR_CENTER.1,
         );
         let path = cursor_path(self.cursor, cursor);
+        let moved = cursor != self.cursor;
         self.cursor = cursor;
         let covered: Vec<bool> = self
             .overlays
@@ -465,11 +665,51 @@ impl App {
             .map(|o| is_covered(&o.monitor, &self.windows))
             .collect();
         let hidden = config::overlays_hidden(self.settings.pause_scope, &covered);
+        let input = Input {
+            pressed: dragging,
+            option: self.options.option
+                && NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option),
+            santa: self.options.santa,
+        };
         for (overlay, hide) in self.overlays.iter_mut().zip(hidden) {
+            let hide = hide || !self.snowing;
             if !hide {
-                overlay.advance(&self.windows, &path, dt);
+                overlay.advance(&self.windows, &path, input, dt);
             }
             overlay.set_visible(!hide);
+        }
+
+        if let (Some(lights), Some(primary)) = (&mut self.lights, self.monitors.first()) {
+            if rescan {
+                lights.poll(now);
+            }
+            let height = primary_height(self.mtm);
+            lights.advance(now, dt, cursor, primary.work_area, height);
+        }
+        let lights_busy = self.lights.as_ref().is_some_and(Lights::busy);
+
+        // Nothing moves unless the sky shows or the mouse does.
+        let still = !(moved && self.snowing)
+            && !self
+                .overlays
+                .iter()
+                .any(|o| o.visible && (o.sky_shows || o.snowballs.active()));
+        let interval = if dragging || lights_busy || self.overlays.iter().any(Overlay::busy) {
+            DRAG_INTERVAL
+        } else if still {
+            RESCAN_INTERVAL
+        } else {
+            FRAME_INTERVAL
+        };
+        if self.timer.interval() != interval {
+            self.timer.set_interval(interval);
+        }
+    }
+
+    fn sim_config(&self) -> sim::Config {
+        sim::Config {
+            simulate_snowfall: false,
+            ..self.settings.to_sim_config()
         }
     }
 
@@ -477,7 +717,7 @@ impl App {
     /// so their snow survives.
     fn reconcile_overlays(&mut self) {
         let primary_height = primary_height(self.mtm);
-        let cfg = self.settings.to_sim_config();
+        let cfg = self.sim_config();
         let displays = self.settings.displays.normalized(self.monitors.len());
         let mut previous = std::mem::take(&mut self.overlays);
         for index in displays.selected_indices(self.monitors.len()) {
@@ -486,7 +726,7 @@ impl App {
                 Some(i) => {
                     let mut overlay = previous.swap_remove(i);
                     if overlay.monitor != monitor {
-                        overlay.place(monitor, primary_height);
+                        overlay.place(monitor, primary_height, &cfg);
                     }
                     overlay
                 }
@@ -588,7 +828,8 @@ fn enumerate_monitors(mtm: MainThreadMarker) -> Vec<Monitor> {
 
 /// Every normal application window on the current Space, frontmost first.
 fn enumerate_windows() -> Vec<Window> {
-    let options = CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let options =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
     let Some(list) = CGWindowListCopyWindowInfo(options, 0) else {
         return Vec::new();
     };
@@ -603,7 +844,12 @@ fn enumerate_windows() -> Vec<Window> {
 /// tiny.
 fn parse_window(info: &NSDictionary<NSString, AnyObject>) -> Option<Window> {
     let number = |dict: &NSDictionary<NSString, AnyObject>, key: &NSString| {
-        Some(dict.objectForKey(key)?.downcast::<NSNumber>().ok()?.as_f64())
+        Some(
+            dict.objectForKey(key)?
+                .downcast::<NSNumber>()
+                .ok()?
+                .as_f64(),
+        )
     };
     if number(info, ns_string!("kCGWindowLayer"))? != 0.0
         || number(info, ns_string!("kCGWindowAlpha"))? <= 0.0
@@ -616,7 +862,10 @@ fn parse_window(info: &NSDictionary<NSString, AnyObject>) -> Option<Window> {
         .ok()?;
     // SAFETY: documented to be a CGRect dictionary, whose keys are strings.
     let bounds = unsafe { bounds.cast_unchecked::<NSString, AnyObject>() };
-    let (x, y) = (number(bounds, ns_string!("X"))?, number(bounds, ns_string!("Y"))?);
+    let (x, y) = (
+        number(bounds, ns_string!("X"))?,
+        number(bounds, ns_string!("Y"))?,
+    );
     let (w, h) = (
         number(bounds, ns_string!("Width"))?,
         number(bounds, ns_string!("Height"))?,
@@ -638,6 +887,14 @@ fn intersects(a: Rect, b: Rect) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
+/// Whether `outer` covers all of `inner`.
+fn contains(outer: Rect, inner: Rect) -> bool {
+    outer.left <= inner.left
+        && outer.top <= inner.top
+        && outer.right >= inner.right
+        && outer.bottom >= inner.bottom
+}
+
 /// The windows overlapping a display with `bounds`, in its local coordinates
 /// and the same order.
 fn windows_on(windows: &[Window], bounds: Rect) -> Vec<Window> {
@@ -656,6 +913,32 @@ fn windows_on(windows: &[Window], bounds: Rect) -> Vec<Window> {
         .collect()
 }
 
+/// The smallest rectangle, in local coordinates, holding every part of a display
+/// with `bounds` that no window covers. `windows` are local too. Empty if
+/// nothing shows.
+fn uncovered_area(bounds: Rect, windows: &[Window]) -> Rect {
+    /// Fine enough to follow windows, coarse enough to cost nothing.
+    const CELL: i32 = 32;
+    let (w, h) = (bounds.width(), bounds.height());
+    let mut area: Option<Rect> = None;
+    for top in (0..h).step_by(CELL as usize) {
+        for left in (0..w).step_by(CELL as usize) {
+            let cell = Rect::new(left, top, (left + CELL).min(w), (top + CELL).min(h));
+            let covered = windows.iter().any(|w| contains(w.rect, cell));
+            if !covered {
+                let a = area.unwrap_or(cell);
+                area = Some(Rect::new(
+                    a.left.min(cell.left),
+                    a.top.min(cell.top),
+                    a.right.max(cell.right),
+                    a.bottom.max(cell.bottom),
+                ));
+            }
+        }
+    }
+    area.unwrap_or(Rect::new(0, 0, 0, 0))
+}
+
 /// Whether the frontmost window on `monitor` is maximized or fullscreen, which
 /// pauses its snow.
 fn is_covered(monitor: &Monitor, windows: &[Window]) -> bool {
@@ -663,10 +946,7 @@ fn is_covered(monitor: &Monitor, windows: &[Window]) -> bool {
     windows
         .iter()
         .find(|w| intersects(w.rect, monitor.bounds))
-        .is_some_and(|w| {
-            let r = w.rect;
-            r.left <= area.left && r.top <= area.top && r.right >= area.right && r.bottom >= area.bottom
-        })
+        .is_some_and(|w| contains(w.rect, area))
 }
 
 #[cfg(test)]
@@ -723,5 +1003,19 @@ mod tests {
         assert!(is_covered(&SECOND, &[elsewhere, maximized, small]));
         assert!(!is_covered(&SECOND, &[small, maximized]));
         assert!(!is_covered(&SECOND, &[elsewhere]));
+    }
+
+    #[test]
+    fn only_the_uncovered_part_of_the_sky_shows() {
+        let bounds = Rect::new(0, 0, 640, 320);
+        assert_eq!(uncovered_area(bounds, &[]), bounds);
+        // The left half is covered: snow shows on the right only.
+        let left_half = window(1, 0, 0, 320, 320);
+        assert_eq!(
+            uncovered_area(bounds, &[left_half]),
+            Rect::new(320, 0, 640, 320)
+        );
+        let right_half = window(2, 320, 0, 640, 320);
+        assert_eq!(uncovered_area(bounds, &[left_half, right_half]).width(), 0);
     }
 }

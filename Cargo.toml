@@ -64,17 +64,25 @@ objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
     "objc2-core-foundation",
+    "objc2-core-graphics",
     "objc2-quartz-core",
     "NSApplication",
     "NSButton",
     "NSCell",
     "NSColor",
     "NSControl",
+    "NSDragging",
+    "NSDraggingItem",
+    "NSDraggingSession",
     "NSEvent",
     "NSGraphics",
+    "NSGraphicsContext",
     "NSImage",
+    "NSImageRep",
     "NSMenu",
     "NSMenuItem",
+    "NSPanel",
+    "NSPasteboard",
     "NSResponder",
     "NSRunningApplication",
     "NSScreen",
@@ -83,33 +91,47 @@ objc2-app-kit = { version = "0.3", default-features = false, features = [
     "NSStatusItem",
     "NSView",
     "NSWindow",
+    "NSWorkspace",
 ] }
 objc2-core-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "CFArray",
+    "CFData",
     "CFDate",
+    "CFNumber",
+    "CFPreferences",
     "CFString",
     "CFURL",
     "CFUserNotification",
 ] }
 objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "std",
+    "CGBitmapContext",
+    "CGColor",
+    "CGColorSpace",
+    "CGContext",
+    "CGDataProvider",
+    "CGImage",
     "CGWindow",
 ] }
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "objc2-core-foundation",
     "NSArray",
+    "NSData",
     "NSDictionary",
     "NSGeometry",
     "NSString",
+    "NSURL",
     "NSValue",
 ] }
 objc2-io-surface = "0.3"
 objc2-quartz-core = { version = "0.3", default-features = false, features = [
     "std",
     "objc2-core-foundation",
+    "objc2-core-graphics",
     "CALayer",
+    "CATransaction",
 ] }
 
 [profile.release]
