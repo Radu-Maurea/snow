@@ -37,10 +37,12 @@ pub enum Feature {
     ControlCenter,
     /// Bulbs in place of the tags' dots on the desktop.
     TagBulbs,
+    /// The lights on decorated folders on the desktop.
+    BlinkingFolders,
 }
 
 impl Feature {
-    pub const ALL: [Feature; 13] = [
+    pub const ALL: [Feature; 14] = [
         Feature::Eco,
         Feature::FallingSnow,
         Feature::SnowOnWindows,
@@ -54,6 +56,7 @@ impl Feature {
         Feature::DirectScreenshots,
         Feature::ControlCenter,
         Feature::TagBulbs,
+        Feature::BlinkingFolders,
     ];
 
     pub fn title(self) -> &'static str {
@@ -71,6 +74,7 @@ impl Feature {
             Feature::DirectScreenshots => "Screenshots go straight to the lights",
             Feature::ControlCenter => "Tinsel on Control Center",
             Feature::TagBulbs => "Bulbs for tags on the desktop (asks for access to Finder)",
+            Feature::BlinkingFolders => "Blinking lights on folders on the desktop",
         }
     }
 
@@ -89,6 +93,7 @@ impl Feature {
             Feature::DirectScreenshots => "directScreenshots",
             Feature::ControlCenter => "controlCenter",
             Feature::TagBulbs => "tagBulbs",
+            Feature::BlinkingFolders => "blinkingFolders",
         }
     }
 

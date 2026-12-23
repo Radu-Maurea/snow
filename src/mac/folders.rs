@@ -1,11 +1,11 @@
-//! "Christmas it!": tinsel and lights on the icon of a folder, from the
-//! Finder's context menu. Asking again takes them off.
+//! "Christmas it!" and "Gift wrap it!": lights or a ribbon around the icon of a
+//! folder, from the Finder's context menu. Asking again takes them off.
 //!
-//! The Finder offers it because `Info.plist` lists it as a service. The icon is
+//! The Finder offers them because `Info.plist` lists them as services. The icon is
 //! an ordinary custom folder icon, so it costs nothing and stays without the
 //! app.
 
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -17,20 +17,17 @@ use objc2_app_kit::{
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
-    CGImageAlphaInfo,
+    CGImageAlphaInfo, CGImageByteOrderInfo, CGInterpolationQuality,
 };
 use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
-use super::garland::{spaced, swag};
-use super::lights::BULB_COLORS;
 use super::sky::image;
-use crate::raster;
-
-/// Pixels on each side of the icon.
-const SIDE: i32 = 512;
+use super::tags;
+use super::wraps::{self, Design, SIDE};
+use crate::raster::{Bgra, Rgb};
 
 /// Marks a folder with our icon. It stays with the folder when that moves.
-const MARK: &std::ffi::CStr = c"io.github.radu-maurea.snow.lights";
+const MARK: &CStr = c"io.github.radu-maurea.snow.lights";
 
 // From libSystem, which every program links.
 extern "C" {
@@ -53,8 +50,8 @@ extern "C" {
     fn removexattr(path: *const c_char, name: *const c_char, options: c_int) -> c_int;
 }
 
-/// Put lights on `folder`, or take them off.
-pub fn toggle(folder: &Path) {
+/// Wrap `folder` in `design`, or unwrap it if it already is.
+pub fn toggle(folder: &Path, design: Design) {
     // Apps and the like are folders too, but changing them breaks them.
     if !folder.is_dir()
         || folder
@@ -63,38 +60,49 @@ pub fn toggle(folder: &Path) {
     {
         return;
     }
-    let done = if is_marked(folder) {
-        undo(folder)
-    } else {
-        decorate(folder)
+    let done = match mark(folder).map(|m| design_of(&m)) {
+        Some(now) if now == design => undo(folder),
+        _ => decorate(folder, design),
     };
     if done.is_none() {
         eprintln!("snow: could not change the icon of {}", folder.display());
     }
 }
 
-fn decorate(folder: &Path) -> Option<()> {
-    let workspace = NSWorkspace::sharedWorkspace();
-    let path = NSString::from_str(folder.to_str()?);
-    let icon = workspace.iconForFile(&path);
-    // An icon the user chose must come back later, so without a copy, stop.
-    if folder.join("Icon\r").exists() {
+/// Bring a decorated `folder` up to date after its tag changed. Returns its
+/// mark, which tells what the icon looks like.
+pub fn refresh(folder: &Path) -> Option<String> {
+    let now = mark(folder)?;
+    let design = design_of(&now);
+    if now != mark_for(folder, design) {
+        decorate(folder, design)?;
+    }
+    mark(folder)
+}
+
+fn decorate(folder: &Path, design: Design) -> Option<()> {
+    // An icon the user chose must come back later, so without a copy, stop. On a
+    // decorated folder it is ours.
+    if mark(folder).is_none() && folder.join("Icon\r").exists() {
+        let path = NSString::from_str(folder.to_str()?);
+        let icon = NSWorkspace::sharedWorkspace().iconForFile(&path);
         let copy = kept_icon(folder)?;
         let tiff = icon.TIFFRepresentationUsingCompression_factor(NSTIFFCompression::LZW, 0.0)?;
         std::fs::create_dir_all(copy.parent()?).ok()?;
         std::fs::write(copy, tiff.to_vec()).ok()?;
     }
-    let picture = with_lights(&icon)?;
+    let picture = image(SIDE, SIDE, &wraps::wrap(design, &bare(folder)?, None));
     let size = NSSize::new(SIDE as f64, SIDE as f64);
     let picture = NSImage::initWithCGImage_size(NSImage::alloc(), &picture, size);
     let c_path = c_path(folder)?;
-    // SAFETY: valid strings, and an empty value.
+    let value = mark_for(folder, design);
+    // SAFETY: valid strings, and a value of the size given.
     let marked = unsafe {
         setxattr(
             c_path.as_ptr(),
             MARK.as_ptr(),
-            c"1".as_ptr().cast(),
-            1,
+            value.as_ptr().cast(),
+            value.len(),
             0,
             0,
         )
@@ -128,11 +136,42 @@ fn set_icon(folder: &Path, icon: Option<&NSImage>) -> Option<()> {
         .then_some(())
 }
 
-fn is_marked(folder: &Path) -> bool {
-    c_path(folder).is_some_and(|path| {
-        // SAFETY: valid strings; without a buffer only the size is returned.
-        unsafe { getxattr(path.as_ptr(), MARK.as_ptr(), std::ptr::null_mut(), 0, 0, 0) >= 0 }
-    })
+/// The design and the color of the folder's tag.
+fn mark_for(folder: &Path, design: Design) -> String {
+    format!("{design:?} {:?}", tags::tag_colors(folder).first())
+}
+
+/// Folders decorated by the first version have another mark, for lights.
+fn design_of(mark: &str) -> Design {
+    if mark.starts_with("Gift") {
+        Design::Gift
+    } else {
+        Design::Lights
+    }
+}
+
+/// What we noted on `folder`, if it is decorated.
+fn mark(folder: &Path) -> Option<String> {
+    attribute(folder, MARK).map(|v| String::from_utf8_lossy(&v).into_owned())
+}
+
+/// The value of an extended attribute, up to 4 KB.
+pub fn attribute(path: &Path, name: &CStr) -> Option<Vec<u8>> {
+    let path = c_path(path)?;
+    let mut value = vec![0u8; 4096];
+    // SAFETY: valid strings, and a buffer of the size given.
+    let len = unsafe {
+        getxattr(
+            path.as_ptr(),
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    value.truncate(usize::try_from(len).ok()?);
+    Some(value)
 }
 
 fn c_path(path: &Path) -> Option<CString> {
@@ -151,47 +190,110 @@ fn kept_icon(folder: &Path) -> Option<PathBuf> {
     )
 }
 
-/// `icon` with two garlands across the front of the folder.
-fn with_lights(icon: &NSImage) -> Option<CFRetained<CGImage>> {
-    let side = SIDE as f64;
+/// `icon` as pixels, a little smaller than the whole image.
+fn pixels(icon: &NSImage) -> Option<Vec<Bgra>> {
+    let n = SIDE as usize;
+    let mut buf = vec![
+        Bgra {
+            b: 0,
+            g: 0,
+            r: 0,
+            a: 0
+        };
+        n * n
+    ];
+    let info = CGImageAlphaInfo::PremultipliedFirst.0 | CGImageByteOrderInfo::Order32Little.0;
+    // SAFETY: `buf` has four bytes per pixel and outlives the context.
+    let context = unsafe {
+        CGBitmapContextCreate(
+            buf.as_mut_ptr().cast(),
+            n,
+            n,
+            8,
+            n * 4,
+            CGColorSpace::new_device_rgb().as_deref(),
+            info,
+        )
+    }?;
+    NSGraphicsContext::saveGraphicsState_class();
+    NSGraphicsContext::setCurrentContext(Some(
+        &NSGraphicsContext::graphicsContextWithCGContext_flipped(&context, false),
+    ));
+    let side = SIDE as f64 * wraps::SCALE as f64;
+    let x = (SIDE as f64 - side) / 2.0;
+    icon.drawInRect(NSRect::new(
+        NSPoint::new(x, x - 6.0),
+        NSSize::new(side, side),
+    ));
+    NSGraphicsContext::restoreGraphicsState_class();
+    drop(context);
+    Some(buf)
+}
+
+/// The bare folder: with the user's own icon, or in the color of its tag, which
+/// the Finder gives only to folders without one.
+fn bare(folder: &Path) -> Option<Vec<Bgra>> {
+    let kept = kept_icon(folder)?;
+    if kept.exists() {
+        let path = NSString::from_str(kept.to_str()?);
+        return pixels(&*NSImage::initWithContentsOfFile(NSImage::alloc(), &path)?);
+    }
+    // Once it is decorated, only another folder still shows the plain icon.
+    // shortcut: folders like Downloads lose their symbol when the design changes,
+    // until they are unwrapped; keep a copy of that icon too if it matters.
+    let plain = if mark(folder).is_some() {
+        Path::new("/usr/share")
+    } else {
+        folder
+    };
+    let path = NSString::from_str(plain.to_str()?);
+    let mut buf = pixels(&NSWorkspace::sharedWorkspace().iconForFile(&path))?;
+    if let Some(&(r, g, b)) = tags::tag_colors(folder).first() {
+        wraps::tint(&mut buf, Rgb(r as f32, g as f32, b as f32));
+    }
+    Some(buf)
+}
+
+/// What to lay over the icon of a decorated `folder`, `side` pixels wide, to
+/// make some of its lights look off, for each phase of blinking.
+pub fn dark_lights(folder: &Path, side: i32) -> Option<Vec<CFRetained<CGImage>>> {
+    let design = design_of(&mark(folder)?);
+    let bare = bare(folder)?;
+    let lit = wraps::wrap(design, &bare, None);
+    (0..wraps::PHASES)
+        .map(|phase| {
+            let mut dark = wraps::wrap(design, &bare, Some(phase));
+            for (d, l) in dark.iter_mut().zip(&lit) {
+                if (d.b, d.g, d.r, d.a) == (l.b, l.g, l.r, l.a) {
+                    *d = Bgra {
+                        b: 0,
+                        g: 0,
+                        r: 0,
+                        a: 0,
+                    };
+                }
+            }
+            smaller(&image(SIDE, SIDE, &dark), side)
+        })
+        .collect()
+}
+
+fn smaller(picture: &CGImage, side: i32) -> Option<CFRetained<CGImage>> {
     // SAFETY: no buffer is passed, so the context makes one of the right size.
     let context = unsafe {
         CGBitmapContextCreate(
             std::ptr::null_mut(),
-            SIDE as usize,
-            SIDE as usize,
+            side as usize,
+            side as usize,
             8,
             0,
             CGColorSpace::new_device_rgb().as_deref(),
             CGImageAlphaInfo::PremultipliedLast.0,
         )
     }?;
-    let whole = NSRect::new(NSPoint::ZERO, NSSize::new(side, side));
-    NSGraphicsContext::saveGraphicsState_class();
-    NSGraphicsContext::setCurrentContext(Some(
-        &NSGraphicsContext::graphicsContextWithCGContext_flipped(&context, false),
-    ));
-    icon.drawInRect(whole);
-    NSGraphicsContext::restoreGraphicsState_class();
-
-    // Where the front of the system's folder is.
-    let paths = [
-        swag((44.0, 178.0), (256.0, 178.0), 66.0),
-        swag((256.0, 178.0), (468.0, 178.0), 66.0),
-        swag((44.0, 300.0), (468.0, 300.0), 84.0),
-    ];
-    let tinsel = raster::tinsel_sprite(SIDE, SIDE, 24.0, &paths);
-    CGContext::draw_image(Some(&context), whole, Some(&image(SIDE, SIDE, &tinsel)));
-    /// Large, to be seen on a small icon.
-    const BULB: i32 = 104;
-    let bulbs = BULB_COLORS.map(|c| image(BULB, BULB, &raster::bulb_sprite(BULB, c)));
-    let points = paths.iter().flat_map(|p| spaced(p, 62.0));
-    for (i, (x, y)) in points.enumerate() {
-        let half = BULB as f64 / 2.0;
-        let at = NSPoint::new(x as f64 - half, side - y as f64 - half - 20.0);
-        let area = NSRect::new(at, NSSize::new(BULB as f64, BULB as f64));
-        CGContext::draw_image(Some(&context), area, Some(&bulbs[i % bulbs.len()]));
-    }
+    CGContext::set_interpolation_quality(Some(&context), CGInterpolationQuality::High);
+    let whole = NSRect::new(NSPoint::ZERO, NSSize::new(side as f64, side as f64));
+    CGContext::draw_image(Some(&context), whole, Some(picture));
     CGBitmapContextCreateImage(Some(&context))
 }
 
@@ -203,26 +305,91 @@ mod tests {
     fn lights_go_on_and_off_a_folder() {
         let folder = std::env::temp_dir().join(format!("snow-folder-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        toggle(&folder);
-        assert!(is_marked(&folder) && folder.join("Icon\r").exists());
+        toggle(&folder, Design::Lights);
+        assert!(mark(&folder).is_some() && folder.join("Icon\r").exists());
         if let Some(out) = std::env::var_os("SNOW_TEST_ICON") {
             let path = NSString::from_str(folder.to_str().unwrap());
             let icon = NSWorkspace::sharedWorkspace().iconForFile(&path);
             icon.setSize(NSSize::new(512.0, 512.0));
             std::fs::write(out, icon.TIFFRepresentation().unwrap().to_vec()).unwrap();
         }
-        toggle(&folder);
-        assert!(!is_marked(&folder) && !folder.join("Icon\r").exists());
+        toggle(&folder, Design::Lights);
+        assert!(mark(&folder).is_none() && !folder.join("Icon\r").exists());
 
         // An icon of the user's own comes back.
-        let own = image(16, 16, &raster::present_sprite(16, (200, 0, 0)));
+        let own = image(16, 16, &crate::raster::present_sprite(16, (200, 0, 0)));
         let own = NSImage::initWithCGImage_size(NSImage::alloc(), &own, NSSize::new(16.0, 16.0));
         set_icon(&folder, Some(&own)).unwrap();
-        toggle(&folder);
-        assert!(is_marked(&folder) && kept_icon(&folder).unwrap().exists());
-        toggle(&folder);
-        assert!(!is_marked(&folder) && folder.join("Icon\r").exists());
+        toggle(&folder, Design::Lights);
+        let kept = std::fs::read(kept_icon(&folder).unwrap()).unwrap();
+        // Another design must not take ours for the user's.
+        toggle(&folder, Design::Gift);
+        toggle(&folder, Design::Lights);
+        assert!(mark(&folder).is_some());
+        assert!(std::fs::read(kept_icon(&folder).unwrap()).unwrap() == kept);
+        toggle(&folder, Design::Lights);
+        assert!(mark(&folder).is_none() && folder.join("Icon\r").exists());
         assert!(!kept_icon(&folder).unwrap().exists());
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn follows_the_tag_and_changes_design() {
+        let folder = std::env::temp_dir().join(format!("snow-tagged-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let tag = |tag: &str| {
+            let plist =
+                format!("<plist version=\"1.0\"><array><string>{tag}</string></array></plist>");
+            let name = c"com.apple.metadata:_kMDItemUserTags";
+            let path = c_path(&folder).unwrap();
+            // SAFETY: valid strings, and a value of the size given.
+            let done = unsafe {
+                setxattr(
+                    path.as_ptr(),
+                    name.as_ptr(),
+                    plist.as_ptr().cast(),
+                    plist.len(),
+                    0,
+                    0,
+                )
+            };
+            assert_eq!(done, 0);
+        };
+        // The middle of the folder's back, which nothing covers.
+        // The system takes a moment to notice a new icon.
+        let color = || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let path = NSString::from_str(folder.to_str().unwrap());
+            let p = pixels(&NSWorkspace::sharedWorkspace().iconForFile(&path)).unwrap()
+                [(150 * SIDE + 130) as usize];
+            (p.r, p.g, p.b)
+        };
+        tag("Red\n6");
+        toggle(&folder, Design::Lights);
+        let (r, g, b) = color();
+        assert!(r > 150 && r > g * 2 && r > b * 2, "{r} {g} {b}");
+        if let Some(out) = std::env::var_os("SNOW_TEST_ICON") {
+            let path = NSString::from_str(folder.to_str().unwrap());
+            let icon = NSWorkspace::sharedWorkspace().iconForFile(&path);
+            icon.setSize(NSSize::new(512.0, 512.0));
+            std::fs::write(out, icon.TIFFRepresentation().unwrap().to_vec()).unwrap();
+        }
+        let before = refresh(&folder);
+        tag("Blue\n4");
+        assert_ne!(refresh(&folder), before);
+        let (r, _, b) = color();
+        assert!(b > 150 && b > r, "{r} {b}");
+
+        // The other design replaces it; the lights that go dark are few.
+        toggle(&folder, Design::Gift);
+        assert_eq!(design_of(&mark(&folder).unwrap()), Design::Gift);
+        assert_eq!(dark_lights(&folder, 128).unwrap().len(), wraps::PHASES);
+        toggle(&folder, Design::Lights);
+        assert_eq!(design_of(&mark(&folder).unwrap()), Design::Lights);
+        toggle(&folder, Design::Gift);
+        toggle(&folder, Design::Gift);
+        assert!(mark(&folder).is_none() && !folder.join("Icon\r").exists());
+        assert!(refresh(&folder).is_none() && dark_lights(&folder, 128).is_none());
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -230,8 +397,8 @@ mod tests {
     fn apps_are_left_alone() {
         let app = std::env::temp_dir().join(format!("snow-{}.app", std::process::id()));
         std::fs::create_dir_all(app.join("Contents")).unwrap();
-        toggle(&app);
-        assert!(!is_marked(&app) && !app.join("Icon\r").exists());
+        toggle(&app, Design::Lights);
+        assert!(mark(&app).is_none() && !app.join("Icon\r").exists());
         std::fs::remove_dir_all(&app).unwrap();
     }
 }

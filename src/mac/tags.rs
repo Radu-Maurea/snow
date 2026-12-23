@@ -1,14 +1,13 @@
-//! Christmas bulbs over the dots of the Finder's tags, on the desktop.
+//! On the desktop: Christmas bulbs over the dots of the Finder's tags, and the
+//! blinking of the lights on decorated folders.
 //!
-//! The dots are drawn by the Finder and cannot be changed, so the bulbs are
-//! laid over them. Only the Finder knows where its icons are; asking it needs
+//! The Finder draws the dots, and icons cannot move, so both are laid over
+//! them. Only the Finder knows where its icons are; asking it needs
 //! the user's permission, and is done only when something may have moved.
 //!
 //! shortcut: only the primary display's desktop, as the Finder's windows do not
 //! tell how far they are scrolled; needs Accessibility access to go further.
 
-use std::ffi::{c_char, c_int, c_void, CString};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
@@ -18,15 +17,19 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{
-    NSFont, NSFontAttributeName, NSScreen, NSStringDrawing, NSWindow, NSWorkspace,
+    NSFont, NSFontAttributeName, NSScreen, NSStringDrawing, NSWindow, NSWindowOcclusionState,
+    NSWorkspace,
 };
+use objc2_core_foundation::CFRetained;
+use objc2_core_graphics::CGImage;
 use objc2_foundation::{
     NSArray, NSData, NSDictionary, NSPoint, NSPropertyListMutabilityOptions,
     NSPropertyListSerialization, NSRect, NSSize, NSString,
 };
+use objc2_quartz_core::CALayer;
 
 use super::sky::{image, image_layer, overlay_window};
-use super::{prefs, show, without_animation};
+use super::{folders, prefs, show, without_animation};
 use crate::raster;
 
 /// Just above the desktop icons, below every window.
@@ -34,6 +37,9 @@ const LEVEL: isize = -20;
 
 /// Not more often than this.
 const MIN_GAP: Duration = Duration::from_secs(2);
+
+/// How long the same lights stay off. Seldom enough to cost next to nothing.
+const BLINK: Duration = Duration::from_millis(800);
 
 /// A dot and how far apart overlapping ones are, in points.
 const DOT: f32 = 9.5;
@@ -65,8 +71,26 @@ struct Icon {
     name: String,
 }
 
-pub struct TagBulbs {
+/// A decorated folder on the desktop.
+struct Folder {
+    name: String,
+    /// What its icon looks like.
+    mark: String,
+    /// Laid over the icon in turn, each with other lights off.
+    dark: Vec<CFRetained<CGImage>>,
+}
+
+pub struct Desktop {
     window: Retained<NSWindow>,
+    /// What is switched on.
+    tags: bool,
+    blink: bool,
+    folders: Vec<Folder>,
+    /// The layers over the folders, by their place in `folders`.
+    lights: Vec<(Retained<CALayer>, usize)>,
+    phase: usize,
+    last_blink: Option<Instant>,
+    last_look: Option<Instant>,
     /// The Finder's answer to the question in flight.
     answer: Option<Receiver<Option<Vec<Icon>>>>,
     asked: Option<Instant>,
@@ -76,15 +100,21 @@ pub struct TagBulbs {
     folder_time: Option<SystemTime>,
 }
 
-impl TagBulbs {
+impl Desktop {
     pub fn new(mtm: MainThreadMarker) -> Self {
         let window = overlay_window(mtm, LEVEL);
         if let Some(screen) = NSScreen::screens(mtm).firstObject() {
             window.setFrame_display(screen.frame(), false);
         }
-        show(&window, true);
         Self {
             window,
+            tags: false,
+            blink: false,
+            folders: Vec::new(),
+            lights: Vec::new(),
+            phase: 0,
+            last_blink: None,
+            last_look: None,
             answer: None,
             asked: None,
             stale: true,
@@ -93,16 +123,34 @@ impl TagBulbs {
         }
     }
 
+    /// Switch the bulbs for tags and the blinking of folders on or off.
+    pub fn switch(&mut self, tags: bool, blink: bool) {
+        if (tags, blink) != (self.tags, self.blink) {
+            (self.tags, self.blink) = (tags, blink);
+            self.look_again();
+        }
+    }
+
+    /// Something on the desktop changed.
+    pub fn look_again(&mut self) {
+        self.stale = true;
+        self.last_look = None;
+    }
+
     /// Look for changes. Icons move and tags change by clicks in the Finder.
     pub fn poll(&mut self, now: Instant, pressed: bool, height: f64) {
-        if self.was_pressed && !pressed && finder_is_active() {
-            self.stale = true;
-        }
+        let clicked = self.was_pressed && !pressed;
         self.was_pressed = pressed;
         let time = desktop().metadata().and_then(|m| m.modified()).ok();
         if time != self.folder_time {
             self.folder_time = time;
-            self.stale = true;
+            self.look_again();
+        }
+        let rested = self.last_look.is_none_or(|t| now - t >= MIN_GAP);
+        if (clicked || rested) && (self.last_look.is_none() || finder_is_active()) {
+            self.stale |= clicked;
+            self.last_look = Some(now);
+            self.stale |= self.find_folders();
         }
 
         if let Some(answer) = &self.answer {
@@ -120,42 +168,116 @@ impl TagBulbs {
         let waited = self.asked.is_none_or(|t| now - t >= MIN_GAP);
         if self.stale && waited {
             self.stale = false;
-            self.asked = Some(now);
-            self.answer = Some(ask_finder());
+            if self.tags || self.blink && !self.folders.is_empty() {
+                self.asked = Some(now);
+                self.answer = Some(ask_finder());
+            } else {
+                self.draw(&[], height);
+            }
         }
+        self.twinkle(now);
     }
 
-    fn draw(&self, icons: &[Icon], height: f64) {
+    /// Bring the decorated folders up to date. Returns whether any changed.
+    fn find_folders(&mut self) -> bool {
+        let side = prefs::desktop_icons().icon as i32 * 2;
+        let mut old = std::mem::take(&mut self.folders);
+        let count = old.len();
+        let mut changed = false;
+        for entry in std::fs::read_dir(desktop()).into_iter().flatten().flatten() {
+            let path = entry.path();
+            let Some(mark) = folders::refresh(&path) else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let known = old
+                .iter()
+                .position(|f| f.name == name && f.mark == mark && f.dark.is_empty() != self.blink);
+            self.folders.push(match known {
+                Some(i) => old.swap_remove(i),
+                None => {
+                    changed = true;
+                    let dark = self.blink.then(|| folders::dark_lights(&path, side));
+                    let dark = dark.flatten().unwrap_or_default();
+                    Folder { name, mark, dark }
+                }
+            });
+        }
+        changed || self.folders.len() != count
+    }
+
+    fn twinkle(&mut self, now: Instant) {
+        let rested = self.last_blink.is_none_or(|t| now - t >= BLINK);
+        let seen = || {
+            self.window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible)
+        };
+        if self.lights.is_empty() || !rested || !seen() {
+            return;
+        }
+        self.last_blink = Some(now);
+        self.phase += 1;
+        without_animation(|| {
+            for (layer, folder) in &self.lights {
+                let dark = &self.folders[*folder].dark;
+                let picture: &AnyObject = dark[self.phase % dark.len()].as_ref();
+                // SAFETY: a CGImage is the documented `contents` type.
+                unsafe { layer.setContents(Some(picture)) };
+            }
+        });
+    }
+
+    fn draw(&mut self, icons: &[Icon], height: f64) {
         let Some(root) = self.window.contentView().and_then(|v| v.layer()) else {
             return;
         };
         let style = prefs::desktop_icons();
+        self.lights.clear();
         without_animation(|| {
             // SAFETY: the layers are ours and only get removed.
             unsafe { root.setSublayers(None) };
             for icon in icons {
-                let colors = tag_colors(&desktop().join(&icon.name));
-                let text = text_width(&icon.name, style.text as f64);
-                let first = first_dot(icon.x, text, colors.len());
-                let y = icon.y + style.icon / 2.0 + 4.0 + style.text * 0.65;
-                // The first one is in front.
-                for (i, color) in colors.iter().enumerate().rev() {
-                    let side = BULB * 2;
-                    let bulb = image_layer(&image(side, side, &raster::bulb_sprite(side, *color)));
-                    bulb.setBounds(NSRect::new(
-                        NSPoint::ZERO,
-                        NSSize::new(BULB as f64, BULB as f64),
-                    ));
-                    let x = first + i as f32 * DOT_STEP;
-                    bulb.setPosition(NSPoint::new(x as f64, height - y as f64));
-                    root.addSublayer(&bulb);
+                let folder = self.folders.iter().position(|f| f.name == icon.name);
+                if let Some(i) = folder.filter(|&i| self.blink && !self.folders[i].dark.is_empty())
+                {
+                    let layer = CALayer::new();
+                    let side = style.icon as f64;
+                    layer.setBounds(NSRect::new(NSPoint::ZERO, NSSize::new(side, side)));
+                    layer.setPosition(NSPoint::new(icon.x as f64, height - icon.y as f64));
+                    root.addSublayer(&layer);
+                    self.lights.push((layer, i));
+                }
+                if self.tags {
+                    draw_tags(&root, icon, &style, height);
                 }
             }
         });
+        // An empty window would still have to be composited.
+        show(&self.window, self.tags || !self.lights.is_empty());
     }
 }
 
-impl Drop for TagBulbs {
+fn draw_tags(root: &CALayer, icon: &Icon, style: &prefs::DesktopIcons, height: f64) {
+    let colors = tag_colors(&desktop().join(&icon.name));
+    let text = text_width(&icon.name, style.text as f64);
+    let first = first_dot(icon.x, text, colors.len());
+    let y = icon.y + style.icon / 2.0 + 4.0 + style.text * 0.65;
+    // The first one is in front.
+    for (i, color) in colors.iter().enumerate().rev() {
+        let side = BULB * 2;
+        let bulb = image_layer(&image(side, side, &raster::bulb_sprite(side, *color)));
+        bulb.setBounds(NSRect::new(
+            NSPoint::ZERO,
+            NSSize::new(BULB as f64, BULB as f64),
+        ));
+        let x = first + i as f32 * DOT_STEP;
+        bulb.setPosition(NSPoint::new(x as f64, height - y as f64));
+        root.addSublayer(&bulb);
+    }
+}
+
+impl Drop for Desktop {
     fn drop(&mut self) {
         self.window.close();
     }
@@ -238,37 +360,12 @@ fn parse_icons(text: &str) -> Vec<Icon> {
         .collect()
 }
 
-// From libSystem, which every program links.
-extern "C" {
-    fn getxattr(
-        path: *const c_char,
-        name: *const c_char,
-        value: *mut c_void,
-        size: usize,
-        position: u32,
-        options: c_int,
-    ) -> isize;
-}
-
 /// The colors of the dots the Finder shows for `file`.
-fn tag_colors(file: &Path) -> Vec<(u8, u8, u8)> {
-    let Ok(path) = CString::new(file.as_os_str().as_bytes()) else {
+pub fn tag_colors(file: &Path) -> Vec<(u8, u8, u8)> {
+    let name = c"com.apple.metadata:_kMDItemUserTags";
+    let Some(value) = folders::attribute(file, name) else {
         return Vec::new();
     };
-    let name = c"com.apple.metadata:_kMDItemUserTags";
-    let mut value = vec![0u8; 4096];
-    // SAFETY: valid strings, and a buffer of the size given.
-    let len = unsafe {
-        getxattr(
-            path.as_ptr(),
-            name.as_ptr(),
-            value.as_mut_ptr().cast(),
-            value.len(),
-            0,
-            0,
-        )
-    };
-    value.truncate(len.max(0) as usize);
     // SAFETY: no format is asked for.
     let tags = unsafe {
         NSPropertyListSerialization::propertyListWithData_options_format_error(

@@ -42,6 +42,12 @@ cat > "$app/Contents/Info.plist" <<PLIST
         <key>NSPortName</key><string>Snow</string>
         <key>NSRequiredContext</key><dict/>
         <key>NSSendFileTypes</key><array><string>public.folder</string></array>
+    </dict><dict>
+        <key>NSMenuItem</key><dict><key>default</key><string>🎁 Gift wrap it!</string></dict>
+        <key>NSMessage</key><string>giftWrapIt</string>
+        <key>NSPortName</key><string>Snow</string>
+        <key>NSRequiredContext</key><dict/>
+        <key>NSSendFileTypes</key><array><string>public.folder</string></array>
     </dict></array>
 </dict>
 </plist>

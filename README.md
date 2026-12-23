@@ -75,8 +75,11 @@ these:
 - **Bulbs for tags on the desktop** (off at first) covers the Finder's tag dots
   with bulbs. macOS asks whether Snow may control the Finder, which is the only one
   that knows where the icons are.
-- **🎄 Christmas it!** in the Finder's context menu of a folder, under *Services*,
-  puts lights on its icon. Choose it again to take them off.
+- **🎄 Christmas it!** and **🎁 Gift wrap it!** in the Finder's context menu of a
+  folder, under *Services*, wrap its icon in lights or in a ribbon, in the color of
+  its tag. Choose the same again to take it off.
+- **Blinking lights on folders on the desktop**: once a folder there is wrapped,
+  macOS asks for the same access to the Finder. In Finder windows the lights stay on.
 - **Santa's sleigh** crosses the sky every 50 seconds, or 2 minutes in Eco mode, behind
   the windows. It
   drops presents when a snowball hits it.

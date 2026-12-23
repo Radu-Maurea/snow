@@ -36,6 +36,7 @@ mod sky;
 mod sleigh;
 mod snowballs;
 mod tags;
+mod wraps;
 
 use std::cell::RefCell;
 use std::path::Path;
@@ -77,7 +78,8 @@ use prefs::Feature;
 use sky::Sky;
 use sleigh::Santa;
 use snowballs::{Mouse, Snowballs};
-use tags::TagBulbs;
+use tags::Desktop;
+use wraps::Design;
 
 /// Time between ticks while a window may be being dragged: 60 per second, so
 /// its snow keeps up.
@@ -529,7 +531,7 @@ struct App {
     options: Input,
     /// Present while switched on.
     lights: Option<Lights>,
-    tag_bulbs: Option<TagBulbs>,
+    desktop: Desktop,
     /// Present while the Control Center is open.
     garland: Option<PanelGarland>,
     /// Kept alive: dropping it removes the menu bar icon.
@@ -580,7 +582,7 @@ define_class!(
         }
 
         /// The Finder's context menu, for the folders on `pasteboard`. Named in
-        /// `Info.plist`.
+        /// `Info.plist`, like the next one.
         #[unsafe(method(christmasIt:userData:error:))]
         fn christmas_it(
             &self,
@@ -588,14 +590,17 @@ define_class!(
             _user_data: Option<&AnyObject>,
             _error: *mut *mut NSString,
         ) {
-            let classes = NSArray::from_slice(&[NSURL::class()]);
-            // SAFETY: NSURL can be read from a pasteboard.
-            let urls = unsafe { pasteboard.readObjectsForClasses_options(&classes, None) };
-            for url in urls.iter().flatten() {
-                if let Some(path) = url.downcast::<NSURL>().ok().and_then(|u| u.path()) {
-                    folders::toggle(Path::new(&path.to_string()));
-                }
-            }
+            wrap_folders(pasteboard, Design::Lights);
+        }
+
+        #[unsafe(method(giftWrapIt:userData:error:))]
+        fn gift_wrap_it(
+            &self,
+            pasteboard: &NSPasteboard,
+            _user_data: Option<&AnyObject>,
+            _error: *mut *mut NSString,
+        ) {
+            wrap_folders(pasteboard, Design::Gift);
         }
 
         #[unsafe(method(openSettings:))]
@@ -616,6 +621,18 @@ impl MenuTarget {
         // SAFETY: NSObject's `init` takes no arguments and returns the object.
         unsafe { msg_send![super(this), init] }
     }
+}
+
+fn wrap_folders(pasteboard: &NSPasteboard, design: Design) {
+    let classes = NSArray::from_slice(&[NSURL::class()]);
+    // SAFETY: NSURL can be read from a pasteboard.
+    let urls = unsafe { pasteboard.readObjectsForClasses_options(&classes, None) };
+    for url in urls.iter().flatten() {
+        if let Some(path) = url.downcast::<NSURL>().ok().and_then(|u| u.path()) {
+            folders::toggle(Path::new(&path.to_string()), design);
+        }
+    }
+    with_app(|app| app.desktop.look_again());
 }
 
 /// Run the overlay until the user quits.
@@ -735,7 +752,7 @@ impl App {
                 snowfall: 1.0,
             },
             lights: None,
-            tag_bulbs: None,
+            desktop: Desktop::new(mtm),
             garland: None,
             _status_item: status_item,
             _menu_target: target,
@@ -780,10 +797,11 @@ impl App {
         if lights != self.lights.is_some() {
             self.lights = lights.then(|| Lights::new(self.mtm));
         }
-        let tag_bulbs = Feature::TagBulbs.enabled();
-        if tag_bulbs != self.tag_bulbs.is_some() {
-            self.tag_bulbs = tag_bulbs.then(|| TagBulbs::new(self.mtm));
-        }
+        let (tags, blink) = (
+            Feature::TagBulbs.enabled(),
+            Feature::BlinkingFolders.enabled(),
+        );
+        self.desktop.switch(tags, blink);
         for (item, amount) in self.amount_items.iter().zip(AMOUNTS) {
             item.setState(state(self.settings.intensity == amount.0));
         }
@@ -812,7 +830,7 @@ impl App {
             },
             snowfall: if low_power { 0.0 } else { 1.0 },
         };
-        if !(self.snowing || lights) {
+        if !(self.snowing || lights || tags || blink) {
             self.timer.stop();
         } else if !self.timer.running() {
             self.timer
@@ -854,8 +872,8 @@ impl App {
                 }
             }
         }
-        if let (true, Some(bulbs)) = (rescan, &mut self.tag_bulbs) {
-            bulbs.poll(
+        if rescan {
+            self.desktop.poll(
                 now,
                 NSEvent::pressedMouseButtons() != 0,
                 primary_height(self.mtm),

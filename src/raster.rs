@@ -16,10 +16,10 @@ use crate::sim::Renderable;
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Bgra {
-    b: u8,
-    g: u8,
-    r: u8,
-    a: u8,
+    pub b: u8,
+    pub g: u8,
+    pub r: u8,
+    pub a: u8,
 }
 
 /// Draws frames into one pixel buffer, remembering what it drew so the next
@@ -169,7 +169,7 @@ impl Painter {
 
 /// An unpremultiplied RGB colour.
 #[derive(Clone, Copy)]
-struct Rgb(f32, f32, f32);
+pub struct Rgb(pub f32, pub f32, pub f32);
 
 impl Rgb {
     fn lerp(self, other: Rgb, t: f32) -> Rgb {
@@ -200,7 +200,7 @@ const PILE_SHADE: Rgb = Rgb(190.0, 210.0, 240.0);
 /// `width`/`height`; the slice is never re-derived per call.
 #[inline]
 #[allow(clippy::too_many_arguments)]
-fn blend(
+pub fn blend(
     buf: &mut [Bgra],
     width: i32,
     height: i32,
