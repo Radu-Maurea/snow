@@ -27,8 +27,9 @@ use objc2_app_kit::{
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
-    NSArray, NSBundle, NSData, NSDictionary, NSLocale, NSPoint, NSPropertyListMutabilityOptions,
-    NSPropertyListSerialization, NSRect, NSSize, NSString,
+    NSArray, NSBundle, NSData, NSDictionary, NSLocale, NSNumber, NSPoint,
+    NSPropertyListMutabilityOptions, NSPropertyListSerialization, NSRect, NSSize, NSString,
+    NSURLUbiquitousItemIsUploadedKey, NSURL,
 };
 use objc2_quartz_core::CALayer;
 
@@ -71,16 +72,21 @@ const TAGS: &CStr = c"com.apple.metadata:_kMDItemUserTags";
 /// The Finder shows this many dots at most.
 const MAX_DOTS: usize = 3;
 
-/// One line per icon: x, y and name.
+/// One line per icon: x, y, name and the name shown, maybe without extension.
 const SCRIPT: &str = r#"
 set out to ""
 tell application "Finder"
     set names to name of every item of desktop
+    try
+        set shown to displayed name of every item of desktop
+    on error
+        set shown to names
+    end try
     set places to desktop position of every item of desktop
 end tell
 repeat with i from 1 to count of names
     set {x, y} to item i of places
-    set out to out & (x as integer) & tab & (y as integer) & tab & (item i of names) & linefeed
+    set out to out & (x as integer) & tab & (y as integer) & tab & (item i of names) & tab & (item i of shown) & linefeed
 end repeat
 out"#;
 
@@ -89,8 +95,19 @@ struct Icon {
     x: f32,
     y: f32,
     name: String,
+    /// The name under it.
+    label: String,
     /// Shown with a cloud after its name.
     cloud: bool,
+    /// iCloud does not have all of it yet, which shows a cloud too.
+    uploading: bool,
+}
+
+impl Icon {
+    fn path(&self) -> PathBuf {
+        // The Finder shows a colon in a file's name as a slash.
+        desktop().join(self.name.replace('/', ":"))
+    }
 }
 
 /// A decorated folder on the desktop.
@@ -122,10 +139,15 @@ pub struct Desktop {
     stale: bool,
     /// Something else than the places of the icons changed.
     stale_drawing: bool,
+    /// When we last looked at what iCloud and other apps change.
+    last_check: Option<Instant>,
+    /// Since when something is uploading.
+    uploading_since: Option<Instant>,
+    /// When the icons last changed, by their place in `icons`.
+    changes: Vec<(i64, i64)>,
     was_pressed: bool,
     folder_time: Option<SystemTime>,
-    /// The Finder sorts the icons, so nobody knows where they are.
-    sorted: bool,
+    style: prefs::DesktopIcons,
 }
 
 impl Desktop {
@@ -148,9 +170,12 @@ impl Desktop {
             ask_again: None,
             stale: true,
             stale_drawing: true,
+            last_check: None,
+            uploading_since: None,
+            changes: Vec::new(),
             was_pressed: false,
             folder_time: None,
-            sorted: false,
+            style: prefs::desktop_icons(),
         }
     }
 
@@ -201,6 +226,7 @@ impl Desktop {
             self.ask_again = None;
             self.stale = true;
         }
+        self.stale |= self.tags && self.clouds_changed(now);
 
         while let Some(answer) = &self.answer {
             match answer.try_recv() {
@@ -226,8 +252,36 @@ impl Desktop {
         self.twinkle(now);
     }
 
+    /// Whether clouds may have come or gone without a click.
+    fn clouds_changed(&mut self, now: Instant) -> bool {
+        // An upload mostly takes seconds, but offline it lasts for hours.
+        let every = match self.uploading_since {
+            Some(since) if now - since < Duration::from_secs(30) => Duration::from_millis(400),
+            Some(_) => Duration::from_secs(10),
+            None => LOOK,
+        };
+        if self.last_check.is_some_and(|t| now - t < every) {
+            return false;
+        }
+        self.last_check = Some(now);
+        let mut uploading = self.icons.iter().filter(|i| i.uploading).peekable();
+        self.uploading_since = match uploading.peek() {
+            Some(_) => self.uploading_since.or(Some(now)),
+            None => None,
+        };
+        let uploaded = uploading.any(|i| !is_uploading(&i.path()));
+        let time = |i: &Icon| i.path().symlink_metadata().ok();
+        let times = self.icons.iter().map(time);
+        let changes = times.map(|m| m.map_or((0, 0), |m| (m.st_ctime(), m.st_ctime_nsec())));
+        let changes: Vec<_> = changes.collect();
+        let changed = changes != self.changes;
+        self.changes = changes;
+        uploaded || changed
+    }
+
     fn wanted(&self) -> bool {
-        !self.sorted && (self.tags || self.blink && !self.folders.is_empty())
+        // Nobody knows where sorted icons are.
+        !self.style.sorted && (self.tags || self.blink && !self.folders.is_empty())
     }
 
     /// Bring the decorated folders up to date. Returns whether any changed.
@@ -236,8 +290,8 @@ impl Desktop {
         let side = style.icon as i32 * 2;
         let mut old = std::mem::take(&mut self.folders);
         let count = old.len();
-        let mut changed = style.sorted != self.sorted;
-        self.sorted = style.sorted;
+        let mut changed = style != self.style;
+        self.style = style;
         for entry in std::fs::read_dir(desktop()).into_iter().flatten().flatten() {
             let path = entry.path();
             let Some(mark) = folders::refresh(&path) else {
@@ -288,7 +342,7 @@ impl Desktop {
         let Some(root) = self.window.contentView().and_then(|v| v.layer()) else {
             return;
         };
-        let style = prefs::desktop_icons();
+        let style = &self.style;
         self.lights.clear();
         without_animation(|| {
             // SAFETY: the layers are ours and only get removed.
@@ -304,8 +358,9 @@ impl Desktop {
                     root.addSublayer(&layer);
                     self.lights.push((layer, i));
                 }
-                if self.tags {
-                    draw_tags(&root, icon, &style, height);
+                // Beside the icon, names are laid out in another way.
+                if self.tags && style.name_below {
+                    draw_tags(&root, icon, style, height);
                 }
             }
         });
@@ -315,7 +370,7 @@ impl Desktop {
 }
 
 fn draw_tags(root: &CALayer, icon: &Icon, style: &prefs::DesktopIcons, height: f64) {
-    let colors = tag_colors(&desktop().join(&icon.name));
+    let colors = tag_colors(&icon.path());
     if colors.is_empty() {
         return;
     }
@@ -349,9 +404,9 @@ impl Drop for Desktop {
 /// with the first line of its name and maybe the cloud.
 fn first_dot(icon: &Icon, size: f64, dots: usize) -> f32 {
     let row = DOT + DOT_STEP * dots.saturating_sub(1) as f32 + GAP;
-    let (text, whole) = first_line(&icon.name, size, MAX_LINE - row);
+    let (text, whole) = first_line(&icon.label, size, MAX_LINE - row);
     let mut line = row + text;
-    if icon.cloud && whole {
+    if (icon.cloud || icon.uploading) && whole {
         line += CLOUD_GAP;
         if line + CLOUD <= MAX_LINE {
             line += CLOUD;
@@ -389,7 +444,7 @@ fn first_line(name: &str, size: f64, max: f32) -> (f32, bool) {
     }
 }
 
-/// When we looked for clouds, and what we found.
+/// Which folders had a cloud when we last looked, and until when to trust that.
 static CLOUDS: Mutex<BTreeMap<PathBuf, (Instant, bool)>> = Mutex::new(BTreeMap::new());
 
 /// Whether some of `path` was only in iCloud when we last looked.
@@ -400,16 +455,29 @@ fn known_cloud(path: &Path) -> Option<bool> {
 
 /// Whether some of `path` is only in iCloud, so the Finder shows a cloud.
 fn has_cloud(path: &Path) -> bool {
-    /// Looking through a large folder takes a while, so not each time.
-    const KEEP: Duration = Duration::from_secs(300);
     let clouds = || CLOUDS.lock().unwrap_or_else(PoisonError::into_inner);
-    let fresh = |(time, _): &&(Instant, bool)| time.elapsed() < KEEP;
-    if let Some((_, cloud)) = clouds().get(path).filter(fresh) {
-        return *cloud;
+    if let Some((until, cloud)) = clouds().get(path) {
+        if Instant::now() < *until {
+            return *cloud;
+        }
     }
+    let start = Instant::now();
     let cloud = is_partly_remote(path);
-    clouds().insert(path.to_path_buf(), (Instant::now(), cloud));
+    // The longer looking takes, the less often: at most 1% of the time.
+    let until = Instant::now() + start.elapsed() * 100;
+    clouds().insert(path.to_path_buf(), (until, cloud));
     cloud
+}
+
+/// Whether iCloud still lacks a change to `path` or to something in it.
+fn is_uploading(path: &Path) -> bool {
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()));
+    let mut value = None;
+    // SAFETY: the value of this key is a number, or nothing outside iCloud.
+    let _ =
+        unsafe { url.getResourceValue_forKey_error(&mut value, NSURLUbiquitousItemIsUploadedKey) };
+    let uploaded = value.and_then(|v| v.downcast::<NSNumber>().ok());
+    uploaded.is_some_and(|v| !v.as_bool())
 }
 
 fn is_partly_remote(path: &Path) -> bool {
@@ -460,16 +528,14 @@ fn ask_finder() -> Receiver<Vec<Icon>> {
             return;
         };
         let mut icons = parse_icons(&String::from_utf8_lossy(&output.stdout));
-        let tagged = |icon: &Icon| {
-            let path = desktop().join(&icon.name);
-            folders::attribute(&path, TAGS).is_some().then_some(path)
-        };
-        for icon in &mut icons {
-            icon.cloud = tagged(icon).is_some_and(|path| known_cloud(&path).unwrap_or(false));
+        let tagged = |icon: &Icon| folders::attribute(&icon.path(), TAGS).is_some();
+        for icon in icons.iter_mut().filter(|i| tagged(i)) {
+            icon.cloud = known_cloud(&icon.path()).unwrap_or(false);
+            icon.uploading = is_uploading(&icon.path());
         }
         let _ = tx.send(icons.clone());
-        for icon in &mut icons {
-            icon.cloud = tagged(icon).is_some_and(|path| has_cloud(&path));
+        for icon in icons.iter_mut().filter(|i| tagged(i)) {
+            icon.cloud = has_cloud(&icon.path());
         }
         let _ = tx.send(icons);
     });
@@ -479,12 +545,14 @@ fn ask_finder() -> Receiver<Vec<Icon>> {
 fn parse_icons(text: &str) -> Vec<Icon> {
     text.lines()
         .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
+            let mut parts = line.splitn(4, '\t');
             Some(Icon {
                 x: parts.next()?.parse().ok()?,
                 y: parts.next()?.parse().ok()?,
                 name: parts.next()?.to_string(),
+                label: parts.next()?.to_string(),
                 cloud: false,
+                uploading: false,
             })
         })
         .collect()
@@ -572,9 +640,10 @@ mod tests {
 
     #[test]
     fn reads_what_the_finder_and_the_tags_say() {
-        let icons = parse_icons("1700\t80\tMy\tfile.txt\n-5\t9\tb\n\nbad\tline\n");
+        let icons = parse_icons("1700\t80\ta/b.txt\ta/b\n-5\t9\tb\tb\n\nbad\tline\n");
         assert_eq!(icons.len(), 2);
-        assert_eq!(icons[0].name, "My\tfile.txt");
+        assert!(icons[0].path().ends_with("a:b.txt"));
+        assert_eq!(icons[0].label, "a/b");
         assert_eq!((icons[1].x, icons[1].y), (-5.0, 9.0));
         let names = ["Gri", "Verde", "Mov", "Albastru", "Galben", "Roșu"].map(String::from);
         assert_eq!(tag_color("Red\n6", &names), Some(6));
@@ -590,13 +659,14 @@ mod tests {
     #[test]
     fn bulbs_are_where_the_finder_draws_dots() {
         let dot = |name: &str, dots, cloud| {
-            let name = name.to_string();
             first_dot(
                 &Icon {
                     x: 0.0,
                     y: 0.0,
-                    name,
-                    cloud,
+                    name: String::new(),
+                    label: name.to_string(),
+                    cloud: false,
+                    uploading: cloud,
                 },
                 12.0,
                 dots,
@@ -606,6 +676,7 @@ mod tests {
             ("PAI", 1, false, -13.25),
             ("CV", 1, false, -12.25),
             ("SI", 1, false, -9.25),
+            ("SI", 2, true, -21.0),
             ("Java", 2, false, -19.25),
             ("Projects", 2, true, -40.25),
             ("CyberSecurity", 1, true, -48.25),
@@ -620,5 +691,6 @@ mod tests {
     fn what_is_on_this_mac_has_no_cloud() {
         assert!(!has_cloud(Path::new("/usr/share/man")));
         assert!(!has_cloud(Path::new("/nowhere")));
+        assert!(!is_uploading(Path::new("/usr/share/man")));
     }
 }

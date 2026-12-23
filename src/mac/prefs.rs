@@ -161,13 +161,16 @@ fn write_bool(app: &'static str, key: &'static str, value: Option<bool>) {
     CFPreferencesAppSynchronize(&app);
 }
 
-/// Sizes of the icons on the desktop and of their names, in points.
+/// How the desktop shows its icons; sizes are in points.
+#[derive(PartialEq)]
 pub struct DesktopIcons {
     /// Whether the Finder sorts them. Then it does not tell where they are, only
     /// where they were before.
     pub sorted: bool,
     pub icon: f32,
     pub text: f32,
+    /// Names are under the icons, not beside them.
+    pub name_below: bool,
 }
 
 pub fn desktop_icons() -> DesktopIcons {
@@ -197,5 +200,6 @@ pub fn desktop_icons() -> DesktopIcons {
         sorted: order.is_some_and(|o| !["none", "grid"].contains(&o.to_string().as_str())),
         icon: number("iconSize").unwrap_or(64.0),
         text: number("textSize").unwrap_or(12.0),
+        name_below: number("labelOnBottom") != Some(0.0),
     }
 }
