@@ -19,12 +19,12 @@ use objc2_core_graphics::{
     CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGContext, CGImage,
     CGImageAlphaInfo, CGImageByteOrderInfo, CGInterpolationQuality,
 };
-use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+use objc2_foundation::{NSPoint, NSProcessInfo, NSRect, NSSize, NSString};
 
 use super::sky::image;
 use super::tags;
 use super::wraps::{self, Design, SIDE};
-use crate::raster::{Bgra, Rgb};
+use crate::raster::Bgra;
 
 /// Marks a folder with our icon. It stays with the folder when that moves.
 const MARK: &CStr = c"io.github.radu-maurea.snow.lights";
@@ -231,7 +231,7 @@ fn pixels(icon: &NSImage) -> Option<Vec<Bgra>> {
 }
 
 /// The bare folder: with the user's own icon, or in the color of its tag, which
-/// the Finder gives only to folders without one.
+/// the Finder gives only to folders without one, since macOS 26.
 fn bare(folder: &Path) -> Option<Vec<Bgra>> {
     let kept = kept_icon(folder)?;
     if kept.exists() {
@@ -248,8 +248,12 @@ fn bare(folder: &Path) -> Option<Vec<Bgra>> {
     };
     let path = NSString::from_str(plain.to_str()?);
     let mut buf = pixels(&NSWorkspace::sharedWorkspace().iconForFile(&path))?;
-    if let Some(&(r, g, b)) = tags::tag_colors(folder).first() {
-        wraps::tint(&mut buf, Rgb(r as f32, g as f32, b as f32));
+    let colored = NSProcessInfo::processInfo()
+        .operatingSystemVersion()
+        .majorVersion
+        >= 26;
+    if let (true, Some(&tag)) = (colored, tags::tag_colors(folder).first()) {
+        wraps::tint(&mut buf, tag);
     }
     Some(buf)
 }

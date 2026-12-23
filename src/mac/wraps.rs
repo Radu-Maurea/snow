@@ -390,17 +390,31 @@ pub fn wrap(design: Design, folder: &[Bgra], off: Option<usize>) -> Vec<Bgra> {
     back
 }
 
-/// Color a gray folder like the Finder does for a tag.
-pub fn tint(folder: &mut [Bgra], tag: Rgb) {
+/// Color a plain folder like the Finder does for a tag of the color `number`.
+pub fn tint(folder: &mut [Bgra], number: u8) {
+    let tag = match number {
+        1 => Rgb(142.0, 142.0, 147.0),
+        2 => Rgb(52.0, 199.0, 89.0),
+        3 => Rgb(203.0, 48.0, 224.0),
+        4 => Rgb(0.0, 136.0, 255.0),
+        5 => Rgb(255.0, 204.0, 0.0),
+        6 => Rgb(255.0, 56.0, 60.0),
+        _ => Rgb(255.0, 141.0, 40.0),
+    };
+    let lightness = |p: Bgra| {
+        (p.r as f32 * 0.3 + p.g as f32 * 0.59 + p.b as f32 * 0.11) / (p.a as f32).max(1.0)
+    };
+    // The middle of its front, a little darker than the color itself.
+    let full = lightness(folder[N / 2 + SIDE as usize * 20 + SIDE as usize / 2]) * 1.07;
     for p in folder.iter_mut().filter(|p| p.a > 0) {
-        let a = p.a as f32 / 255.0;
-        let light = (p.r as f32 * 0.3 + p.g as f32 * 0.59 + p.b as f32 * 0.11) / a / 152.0;
+        let light = lightness(*p) / full.max(0.01);
         // The shadow around it stays black.
         let c = if light > 1.0 {
-            mix(tag, WHITE, ((light - 1.0) * 0.9).min(1.0))
+            mix(tag, WHITE, ((light - 1.0) * 2.2).min(1.0))
         } else {
             mix(Rgb(0.0, 0.0, 0.0), tag, light)
         };
+        let a = p.a as f32 / 255.0;
         (p.r, p.g, p.b) = ((c.0 * a) as u8, (c.1 * a) as u8, (c.2 * a) as u8);
     }
 }

@@ -23,7 +23,7 @@ use objc2_app_kit::{
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
-    NSArray, NSData, NSDictionary, NSPoint, NSPropertyListMutabilityOptions,
+    NSArray, NSBundle, NSData, NSDictionary, NSLocale, NSPoint, NSPropertyListMutabilityOptions,
     NSPropertyListSerialization, NSRect, NSSize, NSString,
 };
 use objc2_quartz_core::CALayer;
@@ -266,7 +266,11 @@ fn draw_tags(root: &CALayer, icon: &Icon, style: &prefs::DesktopIcons, height: f
     // The first one is in front.
     for (i, color) in colors.iter().enumerate().rev() {
         let side = BULB * 2;
-        let bulb = image_layer(&image(side, side, &raster::bulb_sprite(side, *color)));
+        let bulb = image_layer(&image(
+            side,
+            side,
+            &raster::bulb_sprite(side, bulb_color(*color)),
+        ));
         bulb.setBounds(NSRect::new(
             NSPoint::ZERO,
             NSSize::new(BULB as f64, BULB as f64),
@@ -360,8 +364,8 @@ fn parse_icons(text: &str) -> Vec<Icon> {
         .collect()
 }
 
-/// The colors of the dots the Finder shows for `file`.
-pub fn tag_colors(file: &Path) -> Vec<(u8, u8, u8)> {
+/// The colors of the dots the Finder shows for `file`, as its numbers 1 to 7.
+pub fn tag_colors(file: &Path) -> Vec<u8> {
     let name = c"com.apple.metadata:_kMDItemUserTags";
     let Some(value) = folders::attribute(file, name) else {
         return Vec::new();
@@ -378,28 +382,63 @@ pub fn tag_colors(file: &Path) -> Vec<(u8, u8, u8)> {
         return Vec::new();
     };
     // The last ones are shown, the newest in front.
-    let mut colors: Vec<_> = tags
-        .iter()
-        .filter_map(|t| t.downcast::<NSString>().ok())
-        .filter_map(|t| tag_color(&t.to_string()))
-        .collect();
+    let mut colors: Vec<_> = COLOR_NAMES.with(|names| {
+        tags.iter()
+            .filter_map(|t| t.downcast::<NSString>().ok())
+            .filter_map(|t| tag_color(&t.to_string(), names))
+            .collect()
+    });
     colors.reverse();
     colors.truncate(MAX_DOTS);
     colors
 }
 
-/// A tag is its name, a line break and the number of its color.
-fn tag_color(tag: &str) -> Option<(u8, u8, u8)> {
-    Some(match tag.rsplit_once('\n')?.1 {
-        "1" => (170, 170, 178),
-        "2" => (70, 214, 110),
-        "3" => (190, 100, 240),
-        "4" => (84, 156, 255),
-        "5" => (255, 214, 60),
-        "6" => (255, 72, 66),
-        "7" => (255, 150, 40),
-        _ => return None,
-    })
+/// A tag is its name, a line break and the number of its color. In other
+/// languages than English that number can be wrong for the system's own tags, so
+/// their names, in `names` by number, count first.
+fn tag_color(tag: &str, names: &[String]) -> Option<u8> {
+    let (name, number) = tag.split_once('\n').unwrap_or((tag, "0"));
+    let named = names.iter().position(|n| n == name).map(|i| i as u8 + 1);
+    named.or_else(|| number.parse().ok().filter(|n| (1..=7).contains(n)))
+}
+
+thread_local! {
+    static COLOR_NAMES: Vec<String> = color_names().unwrap_or_default();
+}
+
+/// What the Finder calls the colors 1 to 7 in the user's language.
+fn color_names() -> Option<Vec<String>> {
+    let finder = "/System/Library/CoreServices/Finder.app";
+    let bundle = NSBundle::bundleWithPath(&NSString::from_str(finder))?;
+    let language = NSBundle::preferredLocalizationsFromArray_forPreferences(
+        &bundle.localizations(),
+        Some(&NSLocale::preferredLanguages()),
+    )
+    .firstObject()?;
+    let path = format!("{finder}/Contents/Resources/{language}.lproj");
+    let strings = NSBundle::bundleWithPath(&NSString::from_str(&path))?;
+    let name = |number: u8, table: &str| {
+        let key = NSString::from_str(&format!("TG_COLOR_{number}"));
+        let table = NSString::from_str(table);
+        let name = strings.localizedStringForKey_value_table(&key, None, Some(&table));
+        (name != key).then(|| name.to_string())
+    };
+    (1..=7)
+        .map(|n| name(n, "LocalizableMerged").or_else(|| name(n, "Localizable")))
+        .collect()
+}
+
+/// The color of a bulb for a tag of the color `number`.
+fn bulb_color(number: u8) -> (u8, u8, u8) {
+    match number {
+        1 => (170, 170, 178),
+        2 => (70, 214, 110),
+        3 => (190, 100, 240),
+        4 => (84, 156, 255),
+        5 => (255, 214, 60),
+        6 => (255, 72, 66),
+        _ => (255, 150, 40),
+    }
 }
 
 #[cfg(test)]
@@ -412,9 +451,13 @@ mod tests {
         assert_eq!(icons.len(), 2);
         assert_eq!(icons[0].name, "My\tfile.txt");
         assert_eq!((icons[1].x, icons[1].y), (-5.0, 9.0));
-        assert_eq!(tag_color("Red\n6"), Some((255, 72, 66)));
-        assert_eq!(tag_color("Plain\n0"), None);
-        assert_eq!(tag_color("Plain"), None);
+        let names = ["Gri", "Verde", "Mov", "Albastru", "Galben", "Roșu"].map(String::from);
+        assert_eq!(tag_color("Red\n6", &names), Some(6));
+        assert_eq!(tag_color("Roșu\n1", &names), Some(6));
+        assert_eq!(tag_color("Verde", &names), Some(2));
+        assert_eq!(tag_color("Plain\n0", &names), None);
+        assert_eq!(tag_color("Plain", &names), None);
+        assert_eq!(color_names().map(|n| n.len()), Some(7));
         assert!(tag_colors(Path::new("/nowhere")).is_empty());
     }
 
