@@ -1100,10 +1100,9 @@ impl App {
         }
 
         let mouse = NSEvent::mouseLocation();
-        // A little longer than a tick, not to miss a click between two.
-        if Feature::ControlCenter.enabled() && eco::since_click() <= dt as f64 + 0.02 {
+        if Feature::ControlCenter.enabled() {
             let y = primary_height(self.mtm) - mouse.y;
-            self.clicked(mouse.x as f32, y as f32);
+            self.watch_menu_bar(mouse.x as f32, y as f32, dt);
         }
         let cursor = (
             mouse.x as f32 + CURSOR_CENTER.0,
@@ -1200,17 +1199,17 @@ impl App {
         self.set_interval(interval);
     }
 
-    /// The mouse went down at a global top-left point.
-    fn clicked(&mut self, x: f32, y: f32) {
+    /// Remember which menu was opened, with the mouse at a global top-left point.
+    fn watch_menu_bar(&mut self, x: f32, y: f32, dt: f32) {
         let monitor = self.monitors.iter().find(|m| m.bounds.contains(x, y));
         let Some(bounds) = monitor.map(|m| m.bounds) else {
             return;
         };
-        if y < (bounds.top + MAX_MENU_BAR_HEIGHT) as f32 {
+        // Asked last, as only this takes time, and about a little more than a
+        // tick, not to miss a click between two.
+        if y < (bounds.top + MAX_MENU_BAR_HEIGHT) as f32 && eco::since_click() <= dt as f64 + 0.02 {
             let icon = control_center_icon(menu_bar_items(bounds));
             self.chose_control_center = icon.is_some_and(|r| r.contains(x, y));
-        } else if self.garland.is_none() {
-            self.chose_control_center = false;
         }
     }
 
