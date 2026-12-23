@@ -80,6 +80,8 @@ pub fn overlay_window(mtm: MainThreadMarker, level: isize) -> Retained<NSWindow>
 
 /// One sheet of flakes: a small image tiled over the sky, all falling together.
 struct Sheet {
+    /// Shows `layer` down to where its first flakes have fallen.
+    clip: Retained<CALayer>,
     layer: Retained<CALayer>,
     /// Points per second.
     speed: f64,
@@ -101,6 +103,8 @@ pub struct Sky {
     sleigh: Sleigh,
     /// How visible the snowfall is, 0 to 1.
     snowfall: f32,
+    /// The `time` at which snow began to fall from the top.
+    begun: f64,
     /// Seconds of snowfall shown so far.
     time: f64,
 }
@@ -125,7 +129,8 @@ impl Sky {
             ),
             made_for: (NSSize::ZERO, 0, 0.0),
             sleigh: Sleigh::new(),
-            snowfall: 1.0,
+            snowfall: 0.0,
+            begun: 0.0,
             time: 0.0,
         }
     }
@@ -145,8 +150,9 @@ impl Sky {
         }
         self.made_for = (frame.size, density, cfg.fall_speed);
         for old in self.sheets.drain(..) {
-            old.layer.removeFromSuperlayer();
+            old.clip.removeFromSuperlayer();
         }
+        self.begun = self.time;
         let (w, h) = (frame.size.width, frame.size.height);
         let (tile_w, tile_h) = (TILE.0 as f64, TILE.1 as f64);
         let per_sheet = density as f64 / sheets.max(1) as f64;
@@ -171,8 +177,12 @@ impl Sky {
                     layer.addSublayer(&tile);
                 }
             }
-            self.view.addSublayer(&layer);
+            let clip = CALayer::new();
+            clip.setMasksToBounds(true);
+            clip.addSublayer(&layer);
+            self.view.addSublayer(&clip);
             self.sheets.push(Sheet {
+                clip,
                 layer,
                 speed: cfg.fall_speed as f64 * (0.75 + radius / 4.0),
                 phase: i as f64 * 2.4,
@@ -212,26 +222,33 @@ impl Sky {
             .hit(p, &self.view, self.made_for.0.height as f32)
     }
 
-    /// Move the sky on by `dt` seconds, with `snowfall` from 0 to 1 visible, and
-    /// show `loose` flakes.
-    pub fn advance(
-        &mut self,
-        dt: f32,
-        wind: f32,
-        snowfall: f32,
-        santa: Santa,
-        loose: impl Iterator<Item = Vec2>,
-    ) {
+    /// Make the falling snow visible from 0 to 1. After none, it starts to fall
+    /// from the top.
+    pub fn set_snowfall(&mut self, snowfall: f32) {
+        if self.snowfall == 0.0 && snowfall > 0.0 {
+            self.begun = self.time;
+        }
         self.snowfall = snowfall;
+    }
+
+    /// Move the sky on by `dt` seconds, and show `loose` flakes.
+    pub fn advance(&mut self, dt: f32, wind: f32, santa: Santa, loose: impl Iterator<Item = Vec2>) {
         self.time += dt as f64;
+        let snowfall = self.snowfall;
+        let NSSize { width, height } = self.made_for.0;
         let (tile_w, tile_h) = (TILE.0 as f64, TILE.1 as f64);
         for sheet in &self.sheets {
             // Unchanged values cost nothing.
-            sheet.layer.setHidden(snowfall == 0.0);
+            sheet.clip.setHidden(snowfall == 0.0);
             if snowfall == 0.0 {
                 continue;
             }
-            sheet.layer.setOpacity(snowfall);
+            sheet.clip.setOpacity(snowfall);
+            // The edge falls with the flakes, so none is seen to appear.
+            let front = ((self.time - self.begun) * sheet.speed).min(height);
+            let shown = NSRect::new(NSPoint::new(0.0, height - front), NSSize::new(width, front));
+            sheet.clip.setBounds(shown);
+            sheet.clip.setFrame(shown);
             let fallen = self.time * sheet.speed + sheet.phase * 97.0;
             let sway = (self.time * 0.8 + sheet.phase).sin() * wind as f64 + sheet.phase * 131.0;
             sheet.layer.setPosition(NSPoint::new(
@@ -240,7 +257,6 @@ impl Sky {
             ));
         }
 
-        let NSSize { width, height } = self.made_for.0;
         self.sleigh
             .advance(&self.view, (width as f32, height as f32), santa, dt);
         let mut used = 0;

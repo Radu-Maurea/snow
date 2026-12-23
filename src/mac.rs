@@ -36,12 +36,13 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, NSObject};
+use objc2::runtime::{AnyObject, NSObject, Sel};
 use objc2::{define_class, msg_send, sel, AnyThread, ClassType, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSControlStateValueOff, NSControlStateValueOn,
-    NSEvent, NSEventModifierFlags, NSImage, NSMainMenuWindowLevel, NSMenu, NSMenuItem, NSScreen,
-    NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSWindow,
+    NSApplication, NSApplicationActivationPolicy, NSButton, NSControlStateValueOff,
+    NSControlStateValueOn, NSEvent, NSEventModifierFlags, NSFont, NSImage, NSMainMenuWindowLevel,
+    NSMenu, NSMenuItem, NSScreen, NSSquareStatusItemLength, NSStatusBar, NSStatusItem, NSView,
+    NSWindow,
 };
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 use objc2_foundation::{
@@ -354,11 +355,9 @@ impl Overlay {
         }
         let scattered = !loose.is_empty();
         let wind = self.field.config().wind;
+        self.sky.set_snowfall(input.snowfall);
         if self.sky_shows {
-            without_animation(|| {
-                self.sky
-                    .advance(dt, wind, input.snowfall, input.santa, loose.into_iter())
-            });
+            without_animation(|| self.sky.advance(dt, wind, input.santa, loose.into_iter()));
         }
 
         let scene: Scene = (self.field.window_rects().collect(), piles);
@@ -467,11 +466,11 @@ struct App {
     timer: slint::Timer,
     last_tick: Instant,
     last_scan: Option<Instant>,
-    toggle_item: Retained<NSMenuItem>,
+    toggle_item: Retained<NSButton>,
     /// The switches in the menu, in the order of [`Feature::ALL`].
-    feature_items: Vec<Retained<NSMenuItem>>,
+    feature_items: Vec<Retained<NSButton>>,
     /// The choices of how much snow falls, in the order of [`AMOUNTS`].
-    amount_items: Vec<Retained<NSMenuItem>>,
+    amount_items: Vec<Retained<NSButton>>,
     snowing: bool,
     /// Eco mode is on.
     eco: bool,
@@ -520,7 +519,7 @@ define_class!(
         }
 
         #[unsafe(method(toggleFeature:))]
-        fn toggle_feature(&self, sender: &NSMenuItem) {
+        fn toggle_feature(&self, sender: &NSButton) {
             if let Some(&feature) = Feature::ALL.get(sender.tag() as usize) {
                 feature.set_enabled(!feature.enabled());
                 with_app(App::apply_features);
@@ -528,7 +527,7 @@ define_class!(
         }
 
         #[unsafe(method(setAmount:))]
-        fn set_amount(&self, sender: &NSMenuItem) {
+        fn set_amount(&self, sender: &NSButton) {
             if let Some(&(intensity, _)) = AMOUNTS.get(sender.tag() as usize) {
                 with_app(|app| app.set_amount(intensity));
             }
@@ -592,7 +591,12 @@ impl App {
             menu.addItem(&item);
             item
         };
-        let toggle_item = item(&menu, "Toggle snow", sel!(toggleSnow:), "");
+        let check = |menu: &NSMenu, title: &str, action, tag| {
+            let button = check_item(mtm, menu, title, &target, action);
+            button.setTag(tag);
+            button
+        };
+        let toggle_item = check(&menu, "Snow", sel!(toggleSnow:), 0);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         // An item without an action of its own, to open the submenu.
         let amounts = NSMenu::new(mtm);
@@ -602,19 +606,11 @@ impl App {
         menu.addItem(&amount);
         let amount_items = (0..)
             .zip(AMOUNTS)
-            .map(|(i, (_, title))| {
-                let item = item(&amounts, title, sel!(setAmount:), "");
-                item.setTag(i);
-                item
-            })
+            .map(|(i, (_, title))| check(&amounts, title, sel!(setAmount:), i))
             .collect();
         let feature_items = (0..)
             .zip(Feature::ALL)
-            .map(|(i, feature)| {
-                let item = item(&menu, feature.title(), sel!(toggleFeature:), "");
-                item.setTag(i);
-                item
-            })
+            .map(|(i, feature)| check(&menu, feature.title(), sel!(toggleFeature:), i))
             .collect();
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         item(&menu, "Settings…", sel!(openSettings:), ",");
@@ -943,6 +939,44 @@ impl App {
             self.overlays.push(overlay);
         }
     }
+}
+
+/// Add a checkbox to `menu`. Unlike an ordinary item, it leaves the menu open.
+fn check_item(
+    mtm: MainThreadMarker,
+    menu: &NSMenu,
+    title: &str,
+    target: &MenuTarget,
+    action: Sel,
+) -> Retained<NSButton> {
+    /// Where the titles of ordinary items start, and the room around them.
+    const INDENT: f64 = 14.0;
+    const HEIGHT: f64 = 24.0;
+    // SAFETY: `MenuTarget` implements every action given here.
+    let button = unsafe {
+        NSButton::checkboxWithTitle_target_action(
+            &NSString::from_str(title),
+            Some(target),
+            Some(action),
+            mtm,
+        )
+    };
+    button.setFont(Some(&NSFont::menuFontOfSize(0.0)));
+    button.sizeToFit();
+    let size = button.frame().size;
+    button.setFrameOrigin(NSPoint::new(INDENT, (HEIGHT - size.height) / 2.0));
+    let row = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(
+            NSPoint::ZERO,
+            NSSize::new(size.width + 2.0 * INDENT, HEIGHT),
+        ),
+    );
+    row.addSubview(&button);
+    let item = NSMenuItem::new(mtm);
+    item.setView(Some(&row));
+    menu.addItem(&item);
+    button
 }
 
 /// Show the settings window, or bring it forward if it is already open.

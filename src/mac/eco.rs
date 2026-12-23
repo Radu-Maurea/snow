@@ -17,8 +17,11 @@ use objc2_foundation::{ns_string, NSDictionary, NSNumber, NSProcessInfo, NSStrin
 const EVERY: f32 = 120.0;
 const SPELL: f32 = 15.0;
 
-/// Seconds for the snow to appear and to fade away.
+/// Seconds for the last snow to fade away.
 const FADE: f32 = 2.0;
+
+/// Seconds into a spell at which the sleigh sets off.
+const SLEIGH: f32 = 2.0;
 
 /// Without any input for this long, nobody is watching.
 const AWAY: Duration = Duration::from_secs(180);
@@ -41,7 +44,7 @@ impl Spells {
         }
         let before = self.clock;
         self.clock += dt;
-        let sets_off = before < FADE && self.clock >= FADE;
+        let sets_off = before < SLEIGH && self.clock >= SLEIGH;
         if self.clock >= EVERY {
             self.clock = 0.0;
         }
@@ -50,9 +53,10 @@ impl Spells {
 
     /// How visible the falling snow is, 0 to 1.
     pub fn snowfall(&self) -> f32 {
-        (self.clock / FADE)
-            .min((SPELL - self.clock) / FADE)
-            .clamp(0.0, 1.0)
+        if self.clock == 0.0 {
+            return 0.0;
+        }
+        ((SPELL - self.clock) / FADE).clamp(0.0, 1.0)
     }
 }
 
