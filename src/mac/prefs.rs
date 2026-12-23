@@ -163,11 +163,16 @@ fn write_bool(app: &'static str, key: &'static str, value: Option<bool>) {
 
 /// Sizes of the icons on the desktop and of their names, in points.
 pub struct DesktopIcons {
+    /// Whether the Finder sorts them. Then it does not tell where they are, only
+    /// where they were before.
+    pub sorted: bool,
     pub icon: f32,
     pub text: f32,
 }
 
 pub fn desktop_icons() -> DesktopIcons {
+    // The Finder may have changed them.
+    CFPreferencesAppSynchronize(&CFString::from_static_str("com.apple.finder"));
     let view = CFPreferencesCopyAppValue(
         &CFString::from_static_str("DesktopViewSettings"),
         &CFString::from_static_str("com.apple.finder"),
@@ -177,15 +182,19 @@ pub fn desktop_icons() -> DesktopIcons {
         // SAFETY: every CF property list value is an Objective-C object too.
         unsafe { objc2::rc::Retained::retain(CFRetained::as_ptr(&v).as_ptr().cast::<AnyObject>()) }
     });
-    let number = |key: &str| {
+    let entry = |key: &str| {
         let view = view.clone()??.downcast::<NSDictionary>().ok()?;
         let entry = |d: &NSDictionary, key: &str| d.objectForKey(&NSString::from_str(key));
         let icons = entry(&view, "IconViewSettings")?
             .downcast::<NSDictionary>()
             .ok()?;
-        Some(entry(&icons, key)?.downcast::<NSNumber>().ok()?.as_f32())
+        entry(&icons, key)
     };
+    let number = |key: &str| Some(entry(key)?.downcast::<NSNumber>().ok()?.as_f32());
+    let order = entry("arrangeBy").and_then(|o| o.downcast::<NSString>().ok());
     DesktopIcons {
+        // By hand, or snapping to the grid.
+        sorted: order.is_some_and(|o| !["none", "grid"].contains(&o.to_string().as_str())),
         icon: number("iconSize").unwrap_or(64.0),
         text: number("textSize").unwrap_or(12.0),
     }

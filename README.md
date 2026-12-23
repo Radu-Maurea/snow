@@ -80,6 +80,8 @@ these:
   its tag. Choose the same again to take it off.
 - **Blinking lights on folders on the desktop**: once a folder there is wrapped,
   macOS asks for the same access to the Finder. In Finder windows the lights stay on.
+  This and the bulbs for tags work only while the desktop is not sorted (*View > Sort
+  By > None*), as the Finder does not tell where sorted icons are.
 - **Santa's sleigh** crosses the sky every 50 seconds, or 2 minutes in Eco mode, behind
   the windows. It
   drops presents when a snowball hits it.

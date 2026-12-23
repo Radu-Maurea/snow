@@ -13,7 +13,7 @@ const CLEAR: Bgra = Bgra {
 type P = (f32, f32);
 
 /// How large the folder is drawn, to leave room around it.
-pub const SCALE: f32 = 0.88;
+pub const SCALE: f32 = 0.95;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Design {
@@ -284,7 +284,7 @@ pub fn wrap(design: Design, folder: &[Bgra], off: Option<usize>) -> Vec<Bgra> {
     let mut i = 0;
     match design {
         Design::Lights => {
-            paths = coil(182.0, 79.0, 5.0, 25.0, 3, 6.0);
+            paths = coil(176.0, 85.0, 5.0, 27.0, 3, 5.0);
             for (p, f) in &paths {
                 let buf = if *f { &mut front } else { &mut back };
                 stroke(
@@ -301,7 +301,7 @@ pub fn wrap(design: Design, folder: &[Bgra], off: Option<usize>) -> Vec<Bgra> {
                 for (c, _) in dots(p, len / 7.0).into_iter().filter(|_| *f) {
                     let tilt = if i % 2 == 0 { 0.22 } else { -0.22 };
                     let dir = down + tilt;
-                    drop_bulb(buf, c, dir, 20.0, COLORS[i % 4], lit(i));
+                    drop_bulb(buf, c, dir, 22.0, COLORS[i % 4], lit(i));
                     i += 1;
                 }
             }

@@ -98,6 +98,8 @@ pub struct Desktop {
     stale: bool,
     was_pressed: bool,
     folder_time: Option<SystemTime>,
+    /// The Finder sorts the icons, so nobody knows where they are.
+    sorted: bool,
 }
 
 impl Desktop {
@@ -120,6 +122,7 @@ impl Desktop {
             stale: true,
             was_pressed: false,
             folder_time: None,
+            sorted: false,
         }
     }
 
@@ -168,7 +171,8 @@ impl Desktop {
         let waited = self.asked.is_none_or(|t| now - t >= MIN_GAP);
         if self.stale && waited {
             self.stale = false;
-            if self.tags || self.blink && !self.folders.is_empty() {
+            let wanted = self.tags || self.blink && !self.folders.is_empty();
+            if wanted && !self.sorted {
                 self.asked = Some(now);
                 self.answer = Some(ask_finder());
             } else {
@@ -180,10 +184,12 @@ impl Desktop {
 
     /// Bring the decorated folders up to date. Returns whether any changed.
     fn find_folders(&mut self) -> bool {
-        let side = prefs::desktop_icons().icon as i32 * 2;
+        let style = prefs::desktop_icons();
+        let side = style.icon as i32 * 2;
         let mut old = std::mem::take(&mut self.folders);
         let count = old.len();
-        let mut changed = false;
+        let mut changed = style.sorted != self.sorted;
+        self.sorted = style.sorted;
         for entry in std::fs::read_dir(desktop()).into_iter().flatten().flatten() {
             let path = entry.path();
             let Some(mark) = folders::refresh(&path) else {
@@ -254,7 +260,7 @@ impl Desktop {
             }
         });
         // An empty window would still have to be composited.
-        show(&self.window, self.tags || !self.lights.is_empty());
+        show(&self.window, !icons.is_empty());
     }
 }
 

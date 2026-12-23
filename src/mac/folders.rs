@@ -9,6 +9,7 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use objc2::AnyThread;
 use objc2_app_kit::{
@@ -25,6 +26,9 @@ use super::sky::image;
 use super::tags;
 use super::wraps::{self, Design, SIDE};
 use crate::raster::Bgra;
+
+/// Raise it when the drawings change, to redo the folders on the desktop.
+const VERSION: u32 = 2;
 
 /// Marks a folder with our icon. It stays with the folder when that moves.
 const MARK: &CStr = c"io.github.radu-maurea.snow.lights";
@@ -62,22 +66,39 @@ pub fn toggle(folder: &Path, design: Design) {
     }
     let done = match mark(folder).map(|m| design_of(&m)) {
         Some(now) if now == design => undo(folder),
-        _ => decorate(folder, design),
+        Some(_) => replace(folder, design),
+        None => decorate(folder, design),
     };
     if done.is_none() {
         eprintln!("snow: could not change the icon of {}", folder.display());
     }
 }
 
-/// Bring a decorated `folder` up to date after its tag changed. Returns its
-/// mark, which tells what the icon looks like.
+/// Bring a decorated `folder` up to date after its tag changed, which takes a
+/// moment. Returns its mark, which tells what the icon looks like now.
 pub fn refresh(folder: &Path) -> Option<String> {
     let now = mark(folder)?;
     let design = design_of(&now);
     if now != mark_for(folder, design) {
-        decorate(folder, design)?;
+        replace(folder, design)?;
     }
-    mark(folder)
+    Some(now)
+}
+
+/// Change the design of a decorated `folder`. The Finder goes on showing the old
+/// icon unless the folder has none for a moment.
+fn replace(folder: &Path, design: Design) -> Option<()> {
+    /// Long enough for the Finder to notice.
+    const PAUSE: Duration = Duration::from_millis(1500);
+    set_icon(folder, None)?;
+    let folder = folder.to_path_buf();
+    slint::Timer::single_shot(PAUSE, move || {
+        // Unless it was unwrapped in the meantime.
+        if mark(&folder).is_some() {
+            decorate(&folder, design);
+        }
+    });
+    Some(())
 }
 
 fn decorate(folder: &Path, design: Design) -> Option<()> {
@@ -136,9 +157,12 @@ fn set_icon(folder: &Path, icon: Option<&NSImage>) -> Option<()> {
         .then_some(())
 }
 
-/// The design and the color of the folder's tag.
+/// The design, its version, and the color of the folder's tag.
 fn mark_for(folder: &Path, design: Design) -> String {
-    format!("{design:?} {:?}", tags::tag_colors(folder).first())
+    format!(
+        "{design:?} {VERSION} {:?}",
+        tags::tag_colors(folder).first()
+    )
 }
 
 /// Folders decorated by the first version have another mark, for lights.
@@ -304,9 +328,17 @@ fn smaller(picture: &CGImage, side: i32) -> Option<CFRetained<CGImage>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    /// Icons are set from one thread only, as in the app.
+    fn one_at_a_time() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     #[test]
     fn lights_go_on_and_off_a_folder() {
+        let _lock = one_at_a_time();
         let folder = std::env::temp_dir().join(format!("snow-folder-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         toggle(&folder, Design::Lights);
@@ -327,8 +359,8 @@ mod tests {
         toggle(&folder, Design::Lights);
         let kept = std::fs::read(kept_icon(&folder).unwrap()).unwrap();
         // Another design must not take ours for the user's.
-        toggle(&folder, Design::Gift);
-        toggle(&folder, Design::Lights);
+        decorate(&folder, Design::Gift).unwrap();
+        decorate(&folder, Design::Lights).unwrap();
         assert!(mark(&folder).is_some());
         assert!(std::fs::read(kept_icon(&folder).unwrap()).unwrap() == kept);
         toggle(&folder, Design::Lights);
@@ -339,6 +371,7 @@ mod tests {
 
     #[test]
     fn follows_the_tag_and_changes_design() {
+        let _lock = one_at_a_time();
         let folder = std::env::temp_dir().join(format!("snow-tagged-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
         let tag = |tag: &str| {
@@ -371,26 +404,29 @@ mod tests {
         tag("Red\n6");
         toggle(&folder, Design::Lights);
         let (r, g, b) = color();
-        assert!(r > 150 && r > g * 2 && r > b * 2, "{r} {g} {b}");
+        assert!(r > 150 && r / 2 > g && r / 2 > b, "{r} {g} {b}");
         if let Some(out) = std::env::var_os("SNOW_TEST_ICON") {
             let path = NSString::from_str(folder.to_str().unwrap());
             let icon = NSWorkspace::sharedWorkspace().iconForFile(&path);
             icon.setSize(NSSize::new(512.0, 512.0));
             std::fs::write(out, icon.TIFFRepresentation().unwrap().to_vec()).unwrap();
         }
-        let before = refresh(&folder);
+        let before = refresh(&folder).unwrap();
+        assert_eq!(before, mark_for(&folder, Design::Lights));
+        assert!(folder.join("Icon\r").exists(), "up to date");
         tag("Blue\n4");
-        assert_ne!(refresh(&folder), before);
+        assert_eq!(refresh(&folder).unwrap(), before);
+        assert!(!folder.join("Icon\r").exists(), "taken off for a moment");
+        // What the timer does.
+        decorate(&folder, Design::Lights).unwrap();
+        assert_ne!(refresh(&folder).unwrap(), before);
         let (r, _, b) = color();
         assert!(b > 150 && b > r, "{r} {b}");
 
         // The other design replaces it; the lights that go dark are few.
-        toggle(&folder, Design::Gift);
+        decorate(&folder, Design::Gift).unwrap();
         assert_eq!(design_of(&mark(&folder).unwrap()), Design::Gift);
         assert_eq!(dark_lights(&folder, 128).unwrap().len(), wraps::PHASES);
-        toggle(&folder, Design::Lights);
-        assert_eq!(design_of(&mark(&folder).unwrap()), Design::Lights);
-        toggle(&folder, Design::Gift);
         toggle(&folder, Design::Gift);
         assert!(mark(&folder).is_none() && !folder.join("Icon\r").exists());
         assert!(refresh(&folder).is_none() && dark_lights(&folder, 128).is_none());
@@ -399,6 +435,7 @@ mod tests {
 
     #[test]
     fn apps_are_left_alone() {
+        let _lock = one_at_a_time();
         let app = std::env::temp_dir().join(format!("snow-{}.app", std::process::id()));
         std::fs::create_dir_all(app.join("Contents")).unwrap();
         toggle(&app, Design::Lights);
