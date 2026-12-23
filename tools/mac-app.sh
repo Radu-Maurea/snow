@@ -8,8 +8,11 @@ cd "$(dirname "$0")/.."
 MACOSX_DEPLOYMENT_TARGET=10.12 cargo build --release --target x86_64-apple-darwin
 MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release --target aarch64-apple-darwin
 
-app=target/Snow.app
-rm -rf "$app"
+# Put together outside the project: in a folder synced by iCloud, such as the
+# Desktop, macOS marks the app in a way codesign refuses.
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+app=$tmp/Snow.app
 mkdir -p "$app/Contents/MacOS"
 lipo -create -output "$app/Contents/MacOS/snow" \
     target/x86_64-apple-darwin/release/snow \
@@ -36,4 +39,6 @@ PLIST
 # Signed for this machine only: enough to run on Apple Silicon, which refuses
 # unsigned code. Giving it to others without a warning needs a developer ID.
 codesign --force --sign - "$app"
-echo "$app"
+rm -rf target/Snow.app
+ditto "$app" target/Snow.app
+echo target/Snow.app
