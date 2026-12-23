@@ -30,7 +30,6 @@ mod eco;
 mod elf;
 mod folders;
 mod garland;
-mod globe;
 mod lights;
 mod notes;
 mod prefs;
@@ -75,7 +74,6 @@ use crate::SettingsWindow;
 use eco::{Power, Spells};
 use elf::{Elf, House};
 use garland::{Panel, PanelGarland};
-use globe::Globes;
 use lights::Lights;
 use notes::Notes;
 use prefs::Feature;
@@ -238,7 +236,6 @@ struct Overlay {
     field: SnowField,
     snowballs: Snowballs,
     elf: Option<Elf>,
-    globes: Globes,
     /// Whether clicks on this display come to us instead of the windows below.
     captures_mouse: bool,
     visible: bool,
@@ -264,7 +261,6 @@ impl Overlay {
             field: SnowField::new(w as f32, h as f32, cfg),
             snowballs: Snowballs::default(),
             elf: None,
-            globes: Globes::default(),
             captures_mouse: false,
             visible: false,
         };
@@ -379,12 +375,6 @@ impl Overlay {
                     |p| self.sky.hit_sleigh(p),
                     dt,
                 );
-                if input.globes {
-                    self.globes
-                        .advance(&root, b.height() as f32, &windows, input.pressed, dt);
-                } else {
-                    self.globes.clear();
-                }
                 if let Some(elf) = &mut self.elf {
                     elf.advance(&root, b.height() as f32, &windows, &mut self.field, dt);
                     if let Some((on, left, right)) = elf.sweeps() {
@@ -474,8 +464,6 @@ struct Input {
     pressed: bool,
     /// Option is held to make snowballs.
     option: bool,
-    /// Shaken windows become snow globes.
-    globes: bool,
     santa: Santa,
     /// How visible the falling snow is, 0 to 1.
     snowfall: f32,
@@ -782,7 +770,6 @@ impl App {
             options: Input {
                 pressed: false,
                 option: false,
-                globes: false,
                 santa: Santa::Off,
                 snowfall: 1.0,
             },
@@ -864,7 +851,6 @@ impl App {
         self.options = Input {
             pressed: false,
             option: Feature::Snowballs.enabled(),
-            globes: Feature::SnowGlobe.enabled(),
             santa: if !Feature::Sleigh.enabled() || low_power {
                 Santa::Off
             } else if self.eco {
@@ -988,7 +974,6 @@ impl App {
                 && NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option),
             santa,
             snowfall,
-            globes: self.options.globes,
         };
         let on_screen: Vec<Window> = self.dock.iter().chain(&self.windows).copied().collect();
         for (overlay, hide) in self.overlays.iter_mut().zip(hidden) {
@@ -1015,11 +1000,7 @@ impl App {
         let lights_busy = self.lights.as_ref().is_some_and(Lights::busy);
 
         let still = !self.overlays.iter().any(|o| {
-            o.visible
-                && (o.sky_shows && !o.sky.still()
-                    || o.snowballs.active()
-                    || o.elf_works()
-                    || o.globes.active())
+            o.visible && (o.sky_shows && !o.sky.still() || o.snowballs.active() || o.elf_works())
         });
         let saving = self.eco && self.power != Power::Plugged;
         let (snow_interval, sleigh_interval) =
@@ -1039,9 +1020,11 @@ impl App {
             } else {
                 QUIET_INTERVAL
             }
-        } else if self.overlays.iter().any(|o| {
-            o.visible && (o.sky_shows && o.sky.sleigh_flies() || o.elf_works() || o.globes.active())
-        }) {
+        } else if self
+            .overlays
+            .iter()
+            .any(|o| o.visible && (o.sky_shows && o.sky.sleigh_flies() || o.elf_works()))
+        {
             sleigh_interval
         } else {
             snow_interval
@@ -1118,8 +1101,9 @@ impl App {
             intensity: self.intensity(),
             ..self.settings.clone()
         };
-        // Fewer frames, but flakes that move as far as before in each of them.
+        // With fewer frames, flakes that move as far as before in each of them.
         let pace = match settings.intensity {
+            _ if self.smooth => 1.0,
             Intensity::Low => 0.5,
             Intensity::Medium => 0.75,
             Intensity::High | Intensity::Max => 1.0,

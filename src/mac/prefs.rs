@@ -35,8 +35,6 @@ pub enum Feature {
     Elf,
     /// The elf waits in a house whose windows show the battery.
     House,
-    /// A shaken window becomes a snow globe.
-    SnowGlobe,
     /// Notes hanging from the top of the screen.
     Notes,
     Sleigh,
@@ -52,7 +50,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 19] = [
+    pub const ALL: [Feature; 18] = [
         Feature::Eco,
         Feature::FallingSnow,
         Feature::SmoothSnow,
@@ -64,7 +62,6 @@ impl Feature {
         Feature::Snowballs,
         Feature::Elf,
         Feature::House,
-        Feature::SnowGlobe,
         Feature::Notes,
         Feature::Sleigh,
         Feature::Lights,
@@ -85,7 +82,6 @@ impl Feature {
             Feature::SnowOnDock => "Snow on the Dock",
             Feature::Elf => "Elf in the corner (click it to sweep snow)",
             Feature::House => "Gingerbread house for the elf (shows the battery)",
-            Feature::SnowGlobe => "Snow globe (shake a window)",
             Feature::Notes => "Notes on baubles at the top of the screen",
             Feature::SnowAtBottom => "Snow at the bottom of the screen",
             Feature::Snowballs => "Snowballs and snowmen (hold ⌥ and drag snow)",
@@ -109,7 +105,6 @@ impl Feature {
             Feature::SnowOnDock => "snowOnDock",
             Feature::Elf => "elf",
             Feature::House => "house",
-            Feature::SnowGlobe => "snowGlobe",
             Feature::Notes => "notes",
             Feature::SnowAtBottom => "snowAtBottom",
             Feature::Snowballs => "snowballs",
