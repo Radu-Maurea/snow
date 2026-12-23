@@ -1,10 +1,10 @@
 //! The falling snow, in a window behind all app windows.
 //!
 //! What costs is not drawing flakes but making the window server composite the
-//! screen again: measured, that grows with the area that changes and the number
-//! of times per second, hardly with how it is drawn. So the snowfall is a few
-//! ready-made sheets of flakes that only get moved, at a modest frame rate, and
-//! only where the sky is not covered by windows.
+//! screen again: measured, that grows with the number of times per second,
+//! little with the area that changes and hardly with how it is drawn. So the
+//! snowfall is a few ready-made sheets of flakes that only get moved, at a
+//! modest frame rate, and not at all while windows cover the sky.
 
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -21,7 +21,7 @@ use objc2_foundation::{NSPoint, NSRect, NSSize};
 use objc2_quartz_core::CALayer;
 
 use super::prefs::Feature;
-use super::sleigh::Sleigh;
+use super::sleigh::{Santa, Sleigh};
 use crate::geom::{Rect, Vec2};
 use crate::raster::{self, Bgra};
 use crate::sim;
@@ -96,9 +96,11 @@ pub struct Sky {
     /// One layer per loose flake, reused.
     loose: Vec<Retained<CALayer>>,
     flake: CFRetained<CGImage>,
-    /// Size and density `sheets` were made for.
-    made_for: (NSSize, usize),
+    /// Size, density and speed `sheets` were made for.
+    made_for: (NSSize, usize, f32),
     sleigh: Sleigh,
+    /// How visible the snowfall is, 0 to 1.
+    snowfall: f32,
     /// Seconds of snowfall shown so far.
     time: f64,
 }
@@ -121,8 +123,9 @@ impl Sky {
                 FLAKE_SIZE,
                 &raster::flake_sheet(FLAKE_SIZE, FLAKE_SIZE, 1, 2.0),
             ),
-            made_for: (NSSize::ZERO, 0),
+            made_for: (NSSize::ZERO, 0, 0.0),
             sleigh: Sleigh::new(),
+            snowfall: 1.0,
             time: 0.0,
         }
     }
@@ -137,10 +140,10 @@ impl Sky {
             0
         };
         let sheets = sheet_count(density);
-        if self.made_for == (frame.size, density) {
+        if self.made_for == (frame.size, density, cfg.fall_speed) {
             return;
         }
-        self.made_for = (frame.size, density);
+        self.made_for = (frame.size, density, cfg.fall_speed);
         for old in self.sheets.drain(..) {
             old.layer.removeFromSuperlayer();
         }
@@ -194,7 +197,9 @@ impl Sky {
 
     /// Whether nothing in the sky moves.
     pub fn still(&self) -> bool {
-        self.sheets.is_empty() && self.loose.is_empty() && !self.sleigh.flying()
+        (self.sheets.is_empty() || self.snowfall == 0.0)
+            && self.loose.is_empty()
+            && !self.sleigh.flying()
     }
 
     pub fn sleigh_flies(&self) -> bool {
@@ -207,11 +212,26 @@ impl Sky {
             .hit(p, &self.view, self.made_for.0.height as f32)
     }
 
-    /// Move the sky on by `dt` seconds, and show `loose` flakes.
-    pub fn advance(&mut self, dt: f32, wind: f32, santa: bool, loose: impl Iterator<Item = Vec2>) {
+    /// Move the sky on by `dt` seconds, with `snowfall` from 0 to 1 visible, and
+    /// show `loose` flakes.
+    pub fn advance(
+        &mut self,
+        dt: f32,
+        wind: f32,
+        snowfall: f32,
+        santa: Santa,
+        loose: impl Iterator<Item = Vec2>,
+    ) {
+        self.snowfall = snowfall;
         self.time += dt as f64;
         let (tile_w, tile_h) = (TILE.0 as f64, TILE.1 as f64);
         for sheet in &self.sheets {
+            // Unchanged values cost nothing.
+            sheet.layer.setHidden(snowfall == 0.0);
+            if snowfall == 0.0 {
+                continue;
+            }
+            sheet.layer.setOpacity(snowfall);
             let fallen = self.time * sheet.speed + sheet.phase * 97.0;
             let sway = (self.time * 0.8 + sheet.phase).sin() * wind as f64 + sheet.phase * 131.0;
             sheet.layer.setPosition(NSPoint::new(

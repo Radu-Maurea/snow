@@ -143,6 +143,11 @@ impl Lights {
         lights
     }
 
+    /// Whether any more than the peeking bulb shows.
+    pub fn lowered(&self) -> bool {
+        self.lowered > 0.0
+    }
+
     /// Whether the string is moving.
     pub fn busy(&self) -> bool {
         self.lowered != self.target(Instant::now())

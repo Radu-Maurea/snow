@@ -11,7 +11,8 @@ use super::sky::{image, image_layer};
 use crate::geom::Vec2;
 use crate::raster;
 
-/// Seconds from the start of one flight to the start of the next.
+/// Seconds from the start of one flight to the start of the next, unless Eco
+/// mode decides.
 const FLIGHT_EVERY: f32 = 50.0;
 
 /// Points per second.
@@ -47,6 +48,18 @@ struct Present {
     vel: Vec2,
 }
 
+/// When the sleigh sets off.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Santa {
+    /// Never: switched off.
+    Off,
+    /// Every [`FLIGHT_EVERY`] seconds.
+    Regular,
+    /// Not now, or right now: Eco mode decides.
+    Wait,
+    Now,
+}
+
 /// The sleigh over one display. Everything is drawn into the sky's layer.
 pub struct Sleigh {
     picture: Option<CFRetained<CGImage>>,
@@ -67,15 +80,17 @@ impl Sleigh {
     }
 
     /// Move on by `dt` seconds in a sky of `size` points shown by `view`.
-    pub fn advance(&mut self, view: &CALayer, size: (f32, f32), enabled: bool, dt: f32) {
+    pub fn advance(&mut self, view: &CALayer, size: (f32, f32), santa: Santa, dt: f32) {
         self.until_next -= dt;
+        let mut due = santa == Santa::Now;
         if self.until_next <= 0.0 {
             self.until_next = FLIGHT_EVERY;
-            if enabled && self.flight.is_none() {
-                self.take_off(view, size);
-            }
+            due |= santa == Santa::Regular;
         }
-        if !enabled {
+        if due && self.flight.is_none() {
+            self.take_off(view, size);
+        }
+        if santa == Santa::Off {
             self.clear();
         }
 

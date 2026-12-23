@@ -10,9 +10,9 @@
 //! * **Nothing is drawn per frame.** The snowfall is ready-made pictures that
 //!   get moved, behind the app windows ([`sky`]). The overlay above the windows
 //!   holds only settled snow and is redrawn only when that changes.
-//! * **Few frames.** [`frame_intervals`] normally, [`DRAG_INTERVAL`] only while a mouse
-//!   button is down, [`RESCAN_INTERVAL`] while windows hide the sky, and none
-//!   while everything is off.
+//! * **Few frames.** [`frame_intervals`] while snow falls, [`DRAG_INTERVAL`]
+//!   only while a window is dragged, a few ticks per second while nothing moves,
+//!   and none while everything is off. See also [`eco`].
 //! * **The Dock is not the floor.** The overlay sits above app windows but below
 //!   the Dock and menu bar. Snow lands on the bottom edge of the screen, behind
 //!   the Dock (which spans only part of the width, unlike the taskbar).
@@ -24,6 +24,7 @@
 //! are readable without Screen Recording or Accessibility access. The lights
 //! ([`lights`]) read the screenshot folder; macOS may ask about that once.
 
+mod eco;
 mod lights;
 mod prefs;
 mod sky;
@@ -60,9 +61,11 @@ use crate::raster::{Bgra, Painter};
 use crate::settings_window::{self, PreviewMonitor};
 use crate::sim::{self, Renderable, SnowField, Window};
 use crate::SettingsWindow;
+use eco::{Power, Spells};
 use lights::Lights;
 use prefs::Feature;
 use sky::Sky;
+use sleigh::Santa;
 use snowballs::{Mouse, Snowballs};
 
 /// Time between ticks while a window may be being dragged: 60 per second, so
@@ -82,16 +85,34 @@ const AMOUNTS: [(Intensity, &str); 4] = [
 /// proportional to the rate, and snow is slow.
 fn frame_intervals(intensity: Intensity) -> (Duration, Duration) {
     let (snow, sleigh) = match intensity {
-        Intensity::Low => (66, 50),
-        Intensity::Medium | Intensity::High => (50, 33),
+        Intensity::Low => (100, 50),
+        Intensity::Medium => (66, 33),
+        Intensity::High => (50, 33),
         Intensity::Max => (33, 33),
     };
     (Duration::from_millis(snow), Duration::from_millis(sleigh))
 }
 
+/// Time between ticks while only the mouse moves: to scatter snow, and to
+/// notice a window being dragged.
+const MOUSE_INTERVAL: Duration = Duration::from_millis(66);
+
 /// How often windows and displays are re-read. While a mouse button is down
-/// windows are re-read every frame, so snow follows a dragged window.
+/// windows are re-read every tick, so snow follows a dragged window.
 const RESCAN_INTERVAL: Duration = Duration::from_millis(200);
+
+/// The same once the mouse has rested for [`LINGER`] and nothing moves.
+const QUIET_INTERVAL: Duration = Duration::from_millis(500);
+const LINGER: Duration = Duration::from_secs(5);
+
+/// How often to look whether the user is back, in Eco mode.
+const AWAY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often Eco mode looks for a change to or from battery.
+const POWER_CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Growing snow is redrawn this often; any other change at once.
+const GROWTH_REDRAW_SECONDS: f32 = 0.45;
 
 /// Above app windows and floating panels, just below the Dock (20) and the menu
 /// bar (24).
@@ -188,7 +209,8 @@ struct Overlay {
     /// Oldest first; the last one is on screen.
     surfaces: Vec<Surface>,
     /// What the surface on screen shows: windows and piles.
-    drawn: (Vec<Rect>, Vec<Renderable>),
+    drawn: Scene,
+    since_drawn: f32,
     sky: Sky,
     /// Whether any of the sky shows between the windows.
     sky_shows: bool,
@@ -213,6 +235,7 @@ impl Overlay {
             piles,
             surfaces: Vec::new(),
             drawn: Default::default(),
+            since_drawn: 0.0,
             sky: Sky::new(mtm),
             sky_shows: true,
             field: SnowField::new(w as f32, h as f32, cfg),
@@ -329,13 +352,19 @@ impl Overlay {
                 Renderable::Pile { .. } => piles.push(item),
             }
         }
+        let scattered = !loose.is_empty();
         let wind = self.field.config().wind;
         if self.sky_shows {
-            without_animation(|| self.sky.advance(dt, wind, input.santa, loose.into_iter()));
+            without_animation(|| {
+                self.sky
+                    .advance(dt, wind, input.snowfall, input.santa, loose.into_iter())
+            });
         }
 
-        let scene = (self.field.window_rects().collect(), piles);
-        if scene == self.drawn {
+        let scene: Scene = (self.field.window_rects().collect(), piles);
+        self.since_drawn += dt;
+        let only_grows = !scattered && only_grew(&self.drawn, &scene);
+        if scene == self.drawn || (only_grows && self.since_drawn < GROWTH_REDRAW_SECONDS) {
             return;
         }
         // If the window server still holds every buffer, retry next tick.
@@ -345,6 +374,7 @@ impl Overlay {
             without_animation(|| unsafe { self.piles.setContents(Some(&surface.io)) });
             self.surfaces.push(surface);
             self.drawn = scene;
+            self.since_drawn = 0.0;
         }
     }
 
@@ -361,6 +391,22 @@ impl Overlay {
     }
 }
 
+/// The windows and the settled snow on them and on the floor.
+type Scene = (Vec<Rect>, Vec<Renderable>);
+
+/// Whether the only change from `old` to `new` is more settled snow, which is
+/// too slow to be worth drawing at once.
+fn only_grew(old: &Scene, new: &Scene) -> bool {
+    let snow = |scene: &Scene| -> f32 {
+        let height = |item: &Renderable| match item {
+            Renderable::Pile { top_y, base_y, .. } => base_y - top_y,
+            Renderable::Flake { .. } => 0.0,
+        };
+        scene.1.iter().map(height).sum()
+    };
+    old.0 == new.0 && snow(new) >= snow(old)
+}
+
 /// What the user does and wants, for one tick.
 #[derive(Clone, Copy)]
 struct Input {
@@ -368,8 +414,9 @@ struct Input {
     pressed: bool,
     /// Option is held to make snowballs.
     option: bool,
-    /// Santa may fly.
-    santa: bool,
+    santa: Santa,
+    /// How visible the falling snow is, 0 to 1.
+    snowfall: f32,
 }
 
 fn show(window: &NSWindow, visible: bool) {
@@ -426,6 +473,16 @@ struct App {
     /// The choices of how much snow falls, in the order of [`AMOUNTS`].
     amount_items: Vec<Retained<NSMenuItem>>,
     snowing: bool,
+    /// Eco mode is on.
+    eco: bool,
+    spells: Spells,
+    power: Power,
+    /// Nobody can be looking, so nothing moves. Only in Eco mode.
+    away: bool,
+    last_moved: Instant,
+    /// When a window last moved with a mouse button down.
+    last_dragged: Option<Instant>,
+    last_power_check: Option<Instant>,
     /// What is allowed by the switches, combined with the mouse in `tick`.
     options: Input,
     /// Present while switched on.
@@ -598,10 +655,18 @@ impl App {
             feature_items,
             amount_items,
             snowing: true,
+            eco: false,
+            spells: Spells::default(),
+            power: Power::default(),
+            away: false,
+            last_moved: Instant::now(),
+            last_dragged: None,
+            last_power_check: None,
             options: Input {
                 pressed: false,
                 option: false,
-                santa: false,
+                santa: Santa::Off,
+                snowfall: 1.0,
             },
             lights: None,
             _status_item: status_item,
@@ -650,6 +715,9 @@ impl App {
         for (item, amount) in self.amount_items.iter().zip(AMOUNTS) {
             item.setState(state(self.settings.intensity == amount.0));
         }
+        self.eco = Feature::Eco.enabled();
+        // Show the result of a change at once.
+        self.spells = Spells::default();
         let cfg = self.sim_config();
         let primary_height = primary_height(self.mtm);
         for overlay in &mut self.overlays {
@@ -658,10 +726,18 @@ impl App {
             overlay.sky.place(frame, &cfg);
         }
         prefs::hide_system_thumbnail(lights && Feature::DirectScreenshots.enabled());
+        let low_power = self.eco && self.power == Power::LowPowerMode;
         self.options = Input {
             pressed: false,
             option: Feature::Snowballs.enabled(),
-            santa: Feature::Sleigh.enabled(),
+            santa: if !Feature::Sleigh.enabled() || low_power {
+                Santa::Off
+            } else if self.eco {
+                Santa::Wait
+            } else {
+                Santa::Regular
+            },
+            snowfall: if low_power { 0.0 } else { 1.0 },
         };
         if !(self.snowing || lights) {
             self.timer.stop();
@@ -675,7 +751,8 @@ impl App {
 
     fn tick(&mut self) {
         let now = Instant::now();
-        let dt = (now - self.last_tick).as_secs_f32().min(0.25);
+        // Also after sleep, the snow goes on where it was.
+        let dt = (now - self.last_tick).as_secs_f32().min(0.5);
         self.last_tick = now;
 
         if let Some(settings) = self.settings_rx.try_iter().last() {
@@ -685,6 +762,25 @@ impl App {
         }
 
         let rescan = self.last_scan.is_none_or(|t| now - t >= RESCAN_INTERVAL);
+        if rescan && self.eco {
+            self.away = eco::nobody_watches();
+            if self.away {
+                self.last_scan = Some(now);
+                self.set_interval(AWAY_INTERVAL);
+                return;
+            }
+            if self
+                .last_power_check
+                .is_none_or(|t| now - t >= POWER_CHECK_INTERVAL)
+            {
+                self.last_power_check = Some(now);
+                let power = eco::power();
+                if power != self.power {
+                    self.power = power;
+                    self.apply_features();
+                }
+            }
+        }
         if rescan {
             self.last_scan = Some(now);
             // Also catches displays added, removed, moved or resized.
@@ -694,9 +790,13 @@ impl App {
                 self.reconcile_overlays();
             }
         }
-        let dragging = self.snowing && NSEvent::pressedMouseButtons() != 0;
-        if self.snowing && (rescan || dragging) {
-            self.windows = enumerate_windows();
+        let pressed = self.snowing && NSEvent::pressedMouseButtons() != 0;
+        if self.snowing && (rescan || pressed) {
+            let windows = enumerate_windows();
+            if pressed && windows != self.windows {
+                self.last_dragged = Some(now);
+            }
+            self.windows = windows;
             for overlay in &mut self.overlays {
                 overlay.trim_sky(&self.windows);
             }
@@ -710,17 +810,33 @@ impl App {
         let path = cursor_path(self.cursor, cursor);
         let moved = cursor != self.cursor;
         self.cursor = cursor;
+        if moved {
+            self.last_moved = now;
+        }
         let covered: Vec<bool> = self
             .overlays
             .iter()
             .map(|o| is_covered(&o.monitor, &self.windows))
             .collect();
         let hidden = config::overlays_hidden(self.settings.pause_scope, &covered);
+        let Input {
+            mut santa,
+            mut snowfall,
+            ..
+        } = self.options;
+        if self.eco {
+            let shows = self.overlays.iter().any(|o| o.visible && o.sky_shows);
+            if self.spells.advance(dt, shows) && santa == Santa::Wait {
+                santa = Santa::Now;
+            }
+            snowfall *= self.spells.snowfall();
+        }
         let input = Input {
-            pressed: dragging,
+            pressed,
             option: self.options.option
                 && NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option),
-            santa: self.options.santa,
+            santa,
+            snowfall,
         };
         for (overlay, hide) in self.overlays.iter_mut().zip(hidden) {
             let hide = hide || !self.snowing;
@@ -739,17 +855,25 @@ impl App {
         }
         let lights_busy = self.lights.as_ref().is_some_and(Lights::busy);
 
-        // Nothing moves unless the sky shows or the mouse does.
-        let still = !(moved && self.snowing)
-            && !self
-                .overlays
-                .iter()
-                .any(|o| o.visible && (o.sky_shows && !o.sky.still() || o.snowballs.active()));
-        let (snow_interval, sleigh_interval) = frame_intervals(self.settings.intensity);
+        let still = !self
+            .overlays
+            .iter()
+            .any(|o| o.visible && (o.sky_shows && !o.sky.still() || o.snowballs.active()));
+        let (snow_interval, sleigh_interval) = frame_intervals(self.intensity());
+        // Most presses select or scroll: only a window that moves needs its snow
+        // to keep up.
+        let dragging = pressed && self.last_dragged.is_some_and(|t| now - t < RESCAN_INTERVAL);
         let interval = if dragging || lights_busy || self.overlays.iter().any(Overlay::busy) {
             DRAG_INTERVAL
         } else if still {
-            RESCAN_INTERVAL
+            let lights_down = self.lights.as_ref().is_some_and(Lights::lowered);
+            if self.snowing && (moved || pressed) {
+                MOUSE_INTERVAL
+            } else if now - self.last_moved < LINGER || lights_down {
+                RESCAN_INTERVAL
+            } else {
+                QUIET_INTERVAL
+            }
         } else if self
             .overlays
             .iter()
@@ -759,17 +883,41 @@ impl App {
         } else {
             snow_interval
         };
+        self.set_interval(interval);
+    }
+
+    fn set_interval(&self, interval: Duration) {
         if self.timer.interval() != interval {
             self.timer.set_interval(interval);
         }
     }
 
+    /// The chosen amount of snow, or less to save the battery.
+    fn intensity(&self) -> Intensity {
+        if self.eco && self.power != Power::Plugged {
+            Intensity::Low
+        } else {
+            self.settings.intensity
+        }
+    }
+
     fn sim_config(&self) -> sim::Config {
+        let settings = Settings {
+            intensity: self.intensity(),
+            ..self.settings.clone()
+        };
+        // Fewer frames, but flakes that move as far as before in each of them.
+        let pace = match settings.intensity {
+            Intensity::Low => 0.5,
+            Intensity::Medium => 0.75,
+            Intensity::High | Intensity::Max => 1.0,
+        };
         sim::Config {
             simulate_snowfall: false,
             snow_on_windows: Feature::SnowOnWindows.enabled(),
             snow_on_floor: Feature::SnowAtBottom.enabled(),
-            ..self.settings.to_sim_config()
+            fall_speed: sim::Config::default().fall_speed * pace,
+            ..settings.to_sim_config()
         }
     }
 
@@ -1077,5 +1225,34 @@ mod tests {
         );
         let right_half = window(2, 320, 0, 640, 320);
         assert_eq!(uncovered_area(bounds, &[left_half, right_half]).width(), 0);
+    }
+
+    #[test]
+    fn only_growing_snow_waits_to_be_drawn() {
+        let mut field = SnowField::new(
+            800.0,
+            600.0,
+            sim::Config {
+                simulate_snowfall: false,
+                ..sim::Config::default()
+            },
+        );
+        field.set_windows(&[window(1, 100, 200, 500, 400)]);
+        let mut scene = |seconds: i32, left: i32| -> Scene {
+            field.set_windows(&[window(1, left, 200, left + 400, 400)]);
+            for _ in 0..seconds * 10 {
+                field.step(0.1);
+            }
+            (
+                field.window_rects().collect(),
+                field.renderables().collect(),
+            )
+        };
+        let before = scene(8, 100);
+        let grown = scene(4, 100);
+        assert!(only_grew(&before, &grown));
+        // Snow taken away, or a window that moved, shows at once.
+        assert!(!only_grew(&grown, &before));
+        assert!(!only_grew(&grown, &scene(0, 90)));
     }
 }

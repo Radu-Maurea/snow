@@ -50,14 +50,20 @@ cargo run --release
 A snowflake appears in the menu bar, with the settings and a switch for each of
 these:
 
+- **Eco** (on at first): snow falls for 15 seconds every 2 minutes, with Santa,
+  and whenever the desktop is uncovered. Settled snow stays. On battery it falls
+  as on Low, in Low Power Mode not at all, and nothing moves while the display is
+  off, the screen is locked or there was no input for 3 minutes.
 - **Amount of falling snow**: Low, Medium, High or Ultra, the same setting as in
   the settings window. It also sets how often the snow moves, which is what
-  costs: 15 times a second on Low, 20 on Medium and High, 30 on Ultra.
+  costs: 10 times a second on Low, 15 on Medium, 20 on High, 30 on Ultra. Snow
+  falls more slowly on the first two, so it does not look choppier.
 - **Falling snow**, **Snow on windows** and **Snow at the bottom of the screen**,
   each on its own. Without falling snow the app costs next to nothing.
 - **Snowballs**: hold Option (⌥) and drag through settled snow to roll a ball,
   let go to throw it.
-- **Santa's sleigh** crosses the sky every 50 seconds, behind the windows. It
+- **Santa's sleigh** crosses the sky every 50 seconds, or 2 minutes in Eco mode, behind
+  the windows. It
   drops presents when a snowball hits it.
 - **Screenshot lights**: a string of lights at the right edge comes down for
   every new screenshot, with the last five hung on it, and while the pointer is
