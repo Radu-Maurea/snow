@@ -22,7 +22,10 @@ use crate::sim::{SnowField, Window, DOCK};
 /// Size on screen: 2 points for each pixel of the picture.
 const SIZE: (i32, i32) = (raster::ELF_SIZE.0 * 2, raster::ELF_SIZE.1 * 2);
 
-/// Where it waits: its center, from the left edge of the screen.
+/// The middle of the elf himself, without the broom, from the left of that.
+const MIDDLE: i32 = raster::ELF_MIDDLE * 2;
+
+/// Where it waits: its middle, from the left edge of the screen.
 const HOME: f32 = 34.0;
 
 /// Points per second while sweeping.
@@ -33,7 +36,7 @@ const JUMP_SECONDS: f32 = 0.7;
 const JUMP_HEIGHT: f32 = 70.0;
 
 /// How far the broom reaches ahead, and the feet behind, of its center.
-const BROOM: f32 = 26.0;
+const BROOM: f32 = 36.0;
 const FEET: f32 = 10.0;
 
 /// Windows closer to the top than this have no room to stand on.
@@ -236,6 +239,8 @@ impl Elf {
         }
         let layer = pixel_layer(&pictures[0]);
         layer.setBounds(NSRect::new(NSPoint::ZERO, size()));
+        // So that he turns on the spot.
+        layer.setAnchorPoint(NSPoint::new(MIDDLE as f64 / SIZE.0 as f64, 0.5));
         Self {
             window,
             pictures,
@@ -249,7 +254,7 @@ impl Elf {
 
     /// Wait in the corner of the display with these `bounds`.
     pub fn place(&self, bounds: Rect, primary_height: f64) {
-        let left = bounds.left + HOME as i32 - SIZE.0 / 2;
+        let left = bounds.left + HOME as i32 - MIDDLE;
         let corner = Rect::new(left, bounds.bottom - SIZE.1, left + SIZE.0, bounds.bottom);
         self.window
             .setFrame_display(to_cocoa(corner, primary_height), false);

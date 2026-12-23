@@ -748,68 +748,118 @@ pub fn tinsel_sprite(width: i32, height: i32, thick: f32, paths: &[Vec<(f32, f32
     buf
 }
 
-/// Size of [`elf_sprite`].
+/// Size of [`elf_sprite`], and where the middle of the elf himself is in it.
 #[cfg(target_os = "macos")]
-pub const ELF_SIZE: (i32, i32) = (24, 26);
+pub const ELF_SIZE: (i32, i32) = (34, 33);
+#[cfg(target_os = "macos")]
+pub const ELF_MIDDLE: i32 = 13;
 
-/// A pixel-art elf with a broom, facing right: standing (0) or walking (1, 2).
+/// A pixel-art elf with a broom in front, on the right: standing (0) or walking
+/// (1, 2).
 #[cfg(target_os = "macos")]
 pub fn elf_sprite(step: usize) -> Vec<Bgra> {
-    const BODY: [&str; 21] = [
-        "....KKK........",
-        "...KYYYK.......",
-        "...KYYYKK......",
-        "....KKGGGK.....",
-        "....KGGGGGK....",
-        "...KGGGGGGGK...",
-        "...KGGGGGGGGK..",
-        "..KRRRRRRRRRRK.",
-        "..KRRRRRRRRRRK.",
-        "..KSSSSSSSSSSK.",
-        "KKKSSSSKSSKSSK.",
-        "KSSSSSSKSSKSSK.",
-        ".KKSPPSSSSPSSK.",
-        "...KSSSSKKSSK..",
-        "....KKSSSSKK...",
-        "...KGGGGGGGK...",
-        "..KGGGGGGGGGSK.",
-        "..KGRGGGGGGGSK.",
-        "..KBBBBYBBBK...",
-        "..KGGGGGGGGK...",
-        "...KGGGGGGK....",
+    const BODY: [&str; 27] = [
+        "..........LLLLL...........",
+        "........LLLggggLL.........",
+        "......gGLLLLLLLLLL........",
+        "....gGGggggggLLLLLL.......",
+        "...GGg.GGGGGGGggggGL......",
+        "...g..gGGGGGGGGGGGGGG.....",
+        "..YY..GGGGGGGGGGGGGGG.....",
+        "..yy.YgGGYGGGGGYGGGgY.....",
+        ".....RpGRpRGGGRpRGGpR.....",
+        ".....RRRRRRRppRRRRRRR.....",
+        ".....rrHHhhhhhhhhHHrr.....",
+        ".sS..HHhsSSSSSSSshHHH..Ss.",
+        ".SSS.HhsSSSSSSSSSSshH.SSS.",
+        "..SSsHhSSKESSSSKESShHsSS..",
+        "...SsHhSSECSSSSECSShHsS...",
+        ".....HhPPSSSSSSSSPPhH.....",
+        ".....HHhSSSMSSMSSShHH.....",
+        "......HHhSSSMMSSShHH......",
+        "......HHHhhSSSShhHHH......",
+        ".......GHHHHhhHHHHG.......",
+        ".....GGGRRgHHHHgRRGGG.....",
+        "....GGGgRRGgHHgGRRgGGG....",
+        "...GGG.gRRGGGGGGRRg.GGGG..",
+        "...GGg.gYYRRppRRYYg..gGGSS",
+        "...gGG.RyyRRppRRyyR....SS.",
+        "....SSSRRRRRRRRRRRR.......",
+        "....SS.RpRRrrrrRRpR.......",
     ];
-    const LEGS: [[&str; 5]; 3] = [
-        ["...KRWKKRWK....", "...KWRK.KWRK...", "...KRWK.KRWK...", "..KGGGK.KGGGK..", "..KKKKK.KKKKK.."],
-        ["...KRWKKRWK....", "..KWRK..KWRK...", ".KRWK....KRWK..", "KGGGK....KGGGK.", "KKKKK....KKKKK."],
-        ["....KRWRWK.....", "....KWRWRK.....", "....KRWRWK.....", "....KGGGGGK....", "....KKKKKKK...."],
+    const LEGS: [[&str; 6]; 3] = [
+        [
+            ".......RpRr....rRpR.......",
+            ".......RRRr....rRRR.......",
+            ".......rRRr....rRRr.......",
+            ".....Y.UUUU....UUUU.Y.....",
+            ".....UUUUUu....uUUUUU.....",
+            "......uuuuu....uuuuu......",
+        ],
+        [
+            ".......RpRr....rRpR.......",
+            "......RRRr......rRRR......",
+            ".....rRRr........rRRr.....",
+            "...Y.UUUU........UUUU.Y...",
+            "...UUUUUu........uUUUUU...",
+            "....uuuuu........uuuuu....",
+        ],
+        [
+            "........RpRrrRpR..........",
+            "........RRRrrRRR..........",
+            "........rRRrrRRr..........",
+            ".........UUUUUUU.Y........",
+            "........uUUUUUUUUU........",
+            "........uuuuuuuuu.........",
+        ],
     ];
-    // The broom is nearer to the feet in every other step.
-    let swing = if step == 1 { 1 } else { 0 };
+    // The broom swings out in every other step.
+    let swing = if step == 1 { 1.5 } else { 0.0 };
     let (w, h) = ELF_SIZE;
     paint(w, h, |x, y| {
-        let (x, y) = (x as i32, y as usize);
-        let row = BODY.get(y).unwrap_or_else(|| &LEGS[step][y - BODY.len()]);
+        let row = y as usize;
+        let row = BODY.get(row).unwrap_or_else(|| &LEGS[step][row - BODY.len()]);
         let body = row.as_bytes().get(x as usize).copied().unwrap_or(b'.');
-        let handle = 13 + (y as i32 - 12) / 2 + swing * (y as i32 - 12) / 8;
-        let bristles = (y as i32 - 20) / 2;
-        let broom = match y {
-            12..=20 if x == handle => b'B',
-            21.. if (x - handle).abs() <= bristles => b'T',
-            _ => b'.',
+        // Turning around the hand that holds it.
+        let handle = 25.0 + (y - 23.0) * 0.36 + swing * (y - 23.0) / 10.0;
+        let broom = if y > 27.0 && (x - handle).abs() < 1.0 + (y - 27.0) * 0.55 {
+            // Tied at the top, then single straws.
+            match (y < 28.0, x as i32 % 2) {
+                (true, _) => b'r',
+                (_, 0) => b't',
+                _ => b'T',
+            }
+        } else if (17.0..=27.0).contains(&y) && (x - handle).abs() <= 0.5 {
+            b'B'
+        } else {
+            b'.'
         };
-        let rgb = match if body == b'.' { broom } else { body } {
-            b'K' => Rgb(34.0, 32.0, 44.0),
-            b'G' => Rgb(38.0, 146.0, 78.0),
-            b'R' => Rgb(214.0, 48.0, 49.0),
-            b'W' => Rgb(255.0, 255.0, 255.0),
-            b'S' => Rgb(255.0, 214.0, 172.0),
-            b'P' => Rgb(246.0, 150.0, 140.0),
-            b'Y' => Rgb(255.0, 204.0, 64.0),
-            b'B' => Rgb(126.0, 78.0, 44.0),
-            b'T' => Rgb(226.0, 184.0, 92.0),
+        let (r, g, b) = match if body == b'.' { broom } else { body } {
+            b'L' => (58, 196, 74),
+            b'G' => (30, 160, 60),
+            b'g' => (14, 104, 44),
+            b'R' => (226, 38, 44),
+            b'r' => (164, 22, 34),
+            b'p' => (250, 98, 96),
+            b'H' => (70, 38, 16),
+            b'h' => (106, 60, 28),
+            b'S' => (255, 206, 176),
+            b's' => (240, 164, 128),
+            b'P' => (250, 150, 170),
+            b'M' => (206, 48, 62),
+            b'K' => (18, 24, 56),
+            b'E' => (22, 104, 164),
+            b'C' => (70, 206, 250),
+            b'Y' => (255, 226, 70),
+            b'y' => (244, 184, 30),
+            b'U' => (34, 142, 246),
+            b'u' => (16, 92, 190),
+            b'B' => (146, 94, 52),
+            b'T' => (232, 192, 100),
+            b't' => (204, 156, 66),
             _ => return None,
         };
-        Some((rgb, 1.0))
+        Some((Rgb(r as f32, g as f32, b as f32), 1.0))
     })
 }
 
