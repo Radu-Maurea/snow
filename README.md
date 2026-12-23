@@ -75,6 +75,13 @@ these:
 - **Elf**: he waits in the bottom left corner. Click him to have the windows, the
   Dock, the bottom of the screen or everything swept. No new snow settles there
   for a minute.
+- **Gingerbread house for the elf**: its three windows go dark one by one as the
+  battery empties, and the chimney smokes while the Mac is plugged in. Click it to
+  send the elf out.
+- **Snow globe**: shake a window quickly from side to side and snow whirls in a
+  glass around it for three seconds.
+- **Notes on baubles**: *New note…* in the menu hangs one at the top of the screen.
+  Point at it to read, edit or finish it. Notes stay after a restart.
 - **Tinsel on Control Center** while it is open.
 - **Bulbs for tags on the desktop** (off at first) covers the Finder's tag dots
   with bulbs. macOS asks whether Snow may control the Finder, which is the only one

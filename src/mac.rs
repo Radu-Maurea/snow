@@ -30,7 +30,9 @@ mod eco;
 mod elf;
 mod folders;
 mod garland;
+mod globe;
 mod lights;
+mod notes;
 mod prefs;
 mod sky;
 mod sleigh;
@@ -71,9 +73,11 @@ use crate::settings_window::{self, PreviewMonitor};
 use crate::sim::{self, Renderable, SnowField, Window};
 use crate::SettingsWindow;
 use eco::{Power, Spells};
-use elf::Elf;
+use elf::{Elf, House};
 use garland::{Panel, PanelGarland};
+use globe::Globes;
 use lights::Lights;
+use notes::Notes;
 use prefs::Feature;
 use sky::Sky;
 use sleigh::Santa;
@@ -234,6 +238,7 @@ struct Overlay {
     field: SnowField,
     snowballs: Snowballs,
     elf: Option<Elf>,
+    globes: Globes,
     /// Whether clicks on this display come to us instead of the windows below.
     captures_mouse: bool,
     visible: bool,
@@ -259,6 +264,7 @@ impl Overlay {
             field: SnowField::new(w as f32, h as f32, cfg),
             snowballs: Snowballs::default(),
             elf: None,
+            globes: Globes::default(),
             captures_mouse: false,
             visible: false,
         };
@@ -295,13 +301,19 @@ impl Overlay {
         }
     }
 
-    /// Have the elf in the corner, or not.
-    fn keep_elf(&mut self, mtm: MainThreadMarker, keep: bool, primary_height: f64) {
+    /// Have the elf in the corner, in a `house` or not, or no elf.
+    fn keep_elf(
+        &mut self,
+        mtm: MainThreadMarker,
+        keep: bool,
+        house: Option<House>,
+        primary_height: f64,
+    ) {
         if keep != self.elf.is_some() {
             self.elf = keep.then(|| Elf::new(mtm, self.monitor.id));
         }
         if let Some(elf) = &mut self.elf {
-            elf.place(self.monitor.bounds, primary_height);
+            elf.place(self.monitor.bounds, primary_height, house);
             elf.set_visible(self.visible);
         }
     }
@@ -367,6 +379,12 @@ impl Overlay {
                     |p| self.sky.hit_sleigh(p),
                     dt,
                 );
+                if input.globes {
+                    self.globes
+                        .advance(&root, b.height() as f32, &windows, input.pressed, dt);
+                } else {
+                    self.globes.clear();
+                }
                 if let Some(elf) = &mut self.elf {
                     elf.advance(&root, b.height() as f32, &windows, &mut self.field, dt);
                     if let Some((on, left, right)) = elf.sweeps() {
@@ -456,6 +474,8 @@ struct Input {
     pressed: bool,
     /// Option is held to make snowballs.
     option: bool,
+    /// Shaken windows become snow globes.
+    globes: bool,
     santa: Santa,
     /// How visible the falling snow is, 0 to 1.
     snowfall: f32,
@@ -529,10 +549,14 @@ struct App {
     /// When a window last moved with a mouse button down.
     last_dragged: Option<Instant>,
     last_power_check: Option<Instant>,
+    /// For the windows of the elf's house.
+    last_battery_check: Instant,
     /// What is allowed by the switches, combined with the mouse in `tick`.
     options: Input,
     /// Present while switched on.
     lights: Option<Lights>,
+    /// Present while switched on.
+    notes: Option<Notes>,
     desktop: Desktop,
     /// Present while the Control Center is open.
     garland: Option<PanelGarland>,
@@ -603,6 +627,11 @@ define_class!(
             _error: *mut *mut NSString,
         ) {
             wrap_folders(pasteboard, Design::Gift);
+        }
+
+        #[unsafe(method(newNote:))]
+        fn new_note(&self, _sender: Option<&AnyObject>) {
+            notes::edit(self.mtm(), None);
         }
 
         #[unsafe(method(openSettings:))]
@@ -700,6 +729,7 @@ impl App {
             .map(|(i, feature)| check(&menu, feature.title(), sel!(toggleFeature:), i))
             .collect();
         menu.addItem(&NSMenuItem::separatorItem(mtm));
+        item(&menu, "New note…", sel!(newNote:), "n");
         item(&menu, "Settings…", sel!(openSettings:), ",");
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         item(&menu, "Quit", sel!(quitSnow:), "q");
@@ -748,13 +778,16 @@ impl App {
             last_twinkle: Instant::now(),
             last_dragged: None,
             last_power_check: None,
+            last_battery_check: Instant::now(),
             options: Input {
                 pressed: false,
                 option: false,
+                globes: false,
                 santa: Santa::Off,
                 snowfall: 1.0,
             },
             lights: None,
+            notes: None,
             desktop: Desktop::new(mtm),
             garland: None,
             _status_item: status_item,
@@ -800,6 +833,11 @@ impl App {
         if lights != self.lights.is_some() {
             self.lights = lights.then(|| Lights::new(self.mtm));
         }
+        let notes = Feature::Notes.enabled();
+        if notes != self.notes.is_some() {
+            self.notes = notes.then(|| Notes::new(self.mtm));
+        }
+        let notes = self.notes.as_ref().is_some_and(|n| !n.is_empty());
         let (tags, blink) = (
             Feature::TagBulbs.enabled(),
             Feature::BlinkingFolders.enabled(),
@@ -813,18 +851,20 @@ impl App {
         // Show the result of a change at once.
         self.spells = Spells::default();
         let cfg = self.sim_config();
+        let (elf, house) = (Feature::Elf.enabled(), self.house());
         let primary_height = primary_height(self.mtm);
         for overlay in &mut self.overlays {
             overlay.field.set_config(cfg);
             let frame = to_cocoa(overlay.monitor.bounds, primary_height);
             overlay.sky.place(frame, &cfg);
-            overlay.keep_elf(self.mtm, Feature::Elf.enabled(), primary_height);
+            overlay.keep_elf(self.mtm, elf, house, primary_height);
         }
         prefs::hide_system_thumbnail(lights && Feature::DirectScreenshots.enabled());
         let low_power = self.eco && self.power == Power::LowPowerMode;
         self.options = Input {
             pressed: false,
             option: Feature::Snowballs.enabled(),
+            globes: Feature::SnowGlobe.enabled(),
             santa: if !Feature::Sleigh.enabled() || low_power {
                 Santa::Off
             } else if self.eco {
@@ -834,7 +874,7 @@ impl App {
             },
             snowfall: if low_power { 0.0 } else { 1.0 },
         };
-        if !(self.snowing || lights || tags || blink) {
+        if !(self.snowing || lights || notes || tags || blink) {
             self.timer.stop();
         } else if !self.timer.running() {
             self.timer
@@ -883,6 +923,13 @@ impl App {
         }
         if rescan {
             self.last_scan = Some(now);
+            if now - self.last_battery_check >= POWER_CHECK_INTERVAL {
+                self.last_battery_check = now;
+                let (house, height) = (self.house(), primary_height(self.mtm));
+                for overlay in self.overlays.iter_mut().filter(|_| house.is_some()) {
+                    overlay.keep_elf(self.mtm, true, house, height);
+                }
+            }
             // Also catches displays added, removed, moved or resized.
             let monitors = enumerate_monitors(self.mtm);
             if monitors != self.monitors {
@@ -941,6 +988,7 @@ impl App {
                 && NSEvent::modifierFlags_class().contains(NSEventModifierFlags::Option),
             santa,
             snowfall,
+            globes: self.options.globes,
         };
         let on_screen: Vec<Window> = self.dock.iter().chain(&self.windows).copied().collect();
         for (overlay, hide) in self.overlays.iter_mut().zip(hidden) {
@@ -958,10 +1006,20 @@ impl App {
             let height = primary_height(self.mtm);
             lights.advance(now, dt, cursor, primary.work_area, height);
         }
+        if let (Some(notes), Some(primary)) = (&mut self.notes, self.monitors.first()) {
+            let height = primary_height(self.mtm);
+            // The tip of the pointer, not its middle.
+            let tip = (mouse.x as f32, (height - mouse.y) as f32);
+            notes.advance(now, tip, primary.work_area, height);
+        }
         let lights_busy = self.lights.as_ref().is_some_and(Lights::busy);
 
         let still = !self.overlays.iter().any(|o| {
-            o.visible && (o.sky_shows && !o.sky.still() || o.snowballs.active() || o.elf_works())
+            o.visible
+                && (o.sky_shows && !o.sky.still()
+                    || o.snowballs.active()
+                    || o.elf_works()
+                    || o.globes.active())
         });
         let saving = self.eco && self.power != Power::Plugged;
         let (snow_interval, sleigh_interval) =
@@ -972,7 +1030,8 @@ impl App {
         let interval = if dragging || lights_busy || self.overlays.iter().any(Overlay::busy) {
             DRAG_INTERVAL
         } else if still {
-            let lights_down = self.lights.as_ref().is_some_and(Lights::lowered);
+            let lights_down = self.lights.as_ref().is_some_and(Lights::lowered)
+                || self.notes.as_ref().is_some_and(Notes::lowered);
             if self.snowing && (moved || pressed) || self.desktop.waits() {
                 MOUSE_INTERVAL
             } else if now - self.last_moved < LINGER || lights_down {
@@ -980,11 +1039,9 @@ impl App {
             } else {
                 QUIET_INTERVAL
             }
-        } else if self
-            .overlays
-            .iter()
-            .any(|o| o.visible && (o.sky_shows && o.sky.sleigh_flies() || o.elf_works()))
-        {
+        } else if self.overlays.iter().any(|o| {
+            o.visible && (o.sky_shows && o.sky.sleigh_flies() || o.elf_works() || o.globes.active())
+        }) {
             sleigh_interval
         } else {
             snow_interval
@@ -1007,6 +1064,11 @@ impl App {
                 garland.twinkle();
             }
         }
+    }
+
+    /// The elf's house, if it is to have one.
+    fn house(&self) -> Option<House> {
+        (Feature::Elf.enabled() && Feature::House.enabled()).then(|| House::new(eco::battery()))
     }
 
     /// Send the elf on a display to work.
@@ -1078,6 +1140,7 @@ impl App {
     fn reconcile_overlays(&mut self) {
         let primary_height = primary_height(self.mtm);
         let cfg = self.sim_config();
+        let (elf, house) = (Feature::Elf.enabled(), self.house());
         let displays = self.settings.displays.normalized(self.monitors.len());
         let mut previous = std::mem::take(&mut self.overlays);
         for index in displays.selected_indices(self.monitors.len()) {
@@ -1092,7 +1155,7 @@ impl App {
                 }
                 None => Overlay::new(self.mtm, monitor, primary_height, cfg),
             };
-            overlay.keep_elf(self.mtm, Feature::Elf.enabled(), primary_height);
+            overlay.keep_elf(self.mtm, elf, house, primary_height);
             self.overlays.push(overlay);
         }
     }

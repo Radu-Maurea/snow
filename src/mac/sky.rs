@@ -301,6 +301,17 @@ impl Sky {
     }
 }
 
+/// Pictures of single flakes, of the kind that falls.
+pub fn flake_pictures() -> Vec<CFRetained<CGImage>> {
+    let shapes = Feature::TrueWinter.enabled().then(crystals).flatten();
+    (0..8)
+        .map(|_| match &shapes {
+            Some(shapes) => image(48, 48, &raster::crystal_sheet(48, 48, 1, 18.0, shapes)),
+            None => image(16, 16, &raster::flake_sheet(16, 16, 1, 2.8)),
+        })
+        .collect()
+}
+
 /// The opacity of the crystals that `tools/flakes.rs` drew, row by row.
 fn crystals() -> Option<Vec<u8>> {
     let picture = decode_png(include_bytes!("../../assets/flakes.png"))?;

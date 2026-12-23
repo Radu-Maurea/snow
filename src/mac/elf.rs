@@ -1,10 +1,11 @@
-//! The elf who waits in the bottom left corner. Clicked, it offers to sweep
-//! the snow off the windows, the Dock or the bottom of the screen.
+//! The elf who waits in the bottom left corner, or in his gingerbread house
+//! there. Clicked, it offers to sweep the snow off the windows, the Dock or the
+//! bottom of the screen. The windows of the house show how full the battery is.
 
 use std::collections::VecDeque;
 
 use objc2::rc::Retained;
-use objc2::runtime::NSObjectProtocol;
+use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::{define_class, msg_send, sel, DefinedClass, MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSEvent, NSMenu, NSMenuItem, NSView, NSWindow};
 use objc2_core_foundation::{CFRetained, CGAffineTransform};
@@ -23,7 +24,28 @@ use crate::sim::{SnowField, Window, DOCK};
 const SIZE: (i32, i32) = (raster::ELF_SIZE.0 * 2, raster::ELF_SIZE.1 * 2);
 
 /// Where it waits: its center, from the left edge of the screen.
-const HOME: f32 = 34.0;
+const HOME: f32 = 46.0;
+
+/// Size of the house on screen.
+const HOUSE: (i32, i32) = (raster::HOUSE_SIZE.0 * 2, raster::HOUSE_SIZE.1 * 2);
+
+/// How the house looks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct House {
+    /// Windows with light, of three.
+    lit: usize,
+    smoke: bool,
+}
+
+impl House {
+    /// For what [`super::eco::battery`] says.
+    pub fn new(battery: Option<(f32, bool)>) -> Self {
+        let (level, plugged) = battery.unwrap_or((1.0, false));
+        let lit = [0.1, 0.4, 0.7].iter().filter(|&&l| level > l).count();
+        let smoke = plugged;
+        Self { lit, smoke }
+    }
+}
 
 /// Points per second while sweeping.
 const SPEED: f32 = 190.0;
@@ -210,6 +232,9 @@ impl Round {
 pub struct Elf {
     /// Holds the waiting elf and takes its clicks.
     window: Retained<NSWindow>,
+    /// What that window shows: the elf, or its house.
+    waiting: Retained<CALayer>,
+    house: Option<House>,
     pictures: [CFRetained<CGImage>; 3],
     asked: Option<Job>,
     round: Option<Round>,
@@ -230,14 +255,16 @@ impl Elf {
         view.setWantsLayer(true);
         window.setContentView(Some(&view));
         let waiting = pixel_layer(&pictures[0]);
-        waiting.setFrame(NSRect::new(NSPoint::ZERO, size()));
+        waiting.setFrame(NSRect::new(NSPoint::ZERO, size(SIZE)));
         if let Some(root) = view.layer() {
             root.addSublayer(&waiting);
         }
         let layer = pixel_layer(&pictures[0]);
-        layer.setBounds(NSRect::new(NSPoint::ZERO, size()));
+        layer.setBounds(NSRect::new(NSPoint::ZERO, size(SIZE)));
         Self {
             window,
+            waiting,
+            house: None,
             pictures,
             asked: None,
             round: None,
@@ -247,17 +274,39 @@ impl Elf {
         }
     }
 
-    /// Wait in the corner of the display with these `bounds`.
-    pub fn place(&self, bounds: Rect, primary_height: f64) {
-        let left = bounds.left + HOME as i32 - SIZE.0 / 2;
-        let corner = Rect::new(left, bounds.bottom - SIZE.1, left + SIZE.0, bounds.bottom);
+    /// Wait in the corner of the display with these `bounds`, in a `house` or not.
+    pub fn place(&mut self, bounds: Rect, primary_height: f64, house: Option<House>) {
+        let (w, h) = if house.is_some() { HOUSE } else { SIZE };
+        if house != self.house {
+            self.house = house;
+            let own;
+            let picture: &AnyObject = match house {
+                Some(House { lit, smoke }) => {
+                    let (w, h) = raster::HOUSE_SIZE;
+                    own = image(w, h, &raster::house_sprite(lit, smoke));
+                    own.as_ref()
+                }
+                None => self.pictures[0].as_ref(),
+            };
+            without_animation(|| {
+                self.waiting
+                    .setFrame(NSRect::new(NSPoint::ZERO, size((w, h))));
+                // SAFETY: a CGImage is a documented `contents` type.
+                unsafe { self.waiting.setContents(Some(picture)) };
+            });
+        }
+        let left = bounds.left + HOME as i32 - w / 2;
+        let corner = Rect::new(left, bounds.bottom - h, left + w, bounds.bottom);
         self.window
             .setFrame_display(to_cocoa(corner, primary_height), false);
     }
 
     pub fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
-        show(&self.window, visible && self.round.is_none());
+        show(
+            &self.window,
+            visible && (self.round.is_none() || self.house.is_some()),
+        );
     }
 
     /// Whether it is out sweeping, or about to be.
@@ -293,7 +342,7 @@ impl Elf {
         if let Some(job) = self.asked.take() {
             self.round = Some(Round::new(job, windows, height));
             root.addSublayer(&self.layer);
-            show(&self.window, false);
+            show(&self.window, self.visible && self.house.is_some());
         }
         let Some(round) = &mut self.round else {
             return;
@@ -309,7 +358,7 @@ impl Elf {
             Some(Move::Sweep { .. }) => 1 + self.steps as usize % 2,
             _ => 1,
         };
-        let picture: &objc2::runtime::AnyObject = self.pictures[step].as_ref();
+        let picture: &AnyObject = self.pictures[step].as_ref();
         // SAFETY: a CGImage is a documented `contents` type.
         unsafe { self.layer.setContents(Some(picture)) };
         let center = Vec2::new(round.pos.x, round.pos.y - SIZE.1 as f32 / 2.0);
@@ -332,8 +381,8 @@ impl Drop for Elf {
     }
 }
 
-fn size() -> NSSize {
-    NSSize::new(SIZE.0 as f64, SIZE.1 as f64)
+fn size((w, h): (i32, i32)) -> NSSize {
+    NSSize::new(w as f64, h as f64)
 }
 
 /// Pixel art: enlarged without blurring.
@@ -444,6 +493,23 @@ mod tests {
         assert_eq!(run(Job::Windows), [false, true, true]);
         assert_eq!(run(Job::Dock), [true, false, true]);
         assert_eq!(run(Job::Floor), [true, true, false]);
+    }
+
+    #[test]
+    fn the_house_shows_the_battery() {
+        let lit = |level| House::new(Some((level, false))).lit;
+        assert_eq!([0.05, 0.3, 0.5, 1.0].map(lit), [0, 1, 2, 3]);
+        assert!(House::new(Some((0.5, true))).smoke);
+        assert_eq!(House::new(None).lit, 3);
+        // Light changes the picture, each window by itself.
+        let picture = |lit| {
+            raster::house_sprite(lit, false)
+                .iter()
+                .map(|p| p.r as u32)
+                .sum()
+        };
+        let bright: [u32; 4] = [0, 1, 2, 3].map(picture);
+        assert!(bright.windows(2).all(|p| p[0] < p[1]), "{bright:?}");
     }
 
     #[test]

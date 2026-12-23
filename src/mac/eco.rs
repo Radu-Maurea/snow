@@ -10,7 +10,7 @@ use std::time::Duration;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, sel};
-use objc2_foundation::{ns_string, NSDictionary, NSNumber, NSProcessInfo, NSString};
+use objc2_foundation::{ns_string, NSArray, NSDictionary, NSNumber, NSProcessInfo, NSString};
 
 /// Seconds from the start of one spell of snow to the next, and how long it
 /// lasts.
@@ -73,6 +73,12 @@ pub enum Power {
 #[link(name = "IOKit", kind = "framework")]
 extern "C" {
     fn IOPSGetTimeRemainingEstimate() -> f64;
+    fn IOPSCopyPowerSourcesInfo() -> *mut AnyObject;
+    fn IOPSCopyPowerSourcesList(info: &AnyObject) -> *mut NSArray<AnyObject>;
+    fn IOPSGetPowerSourceDescription(
+        info: &AnyObject,
+        source: &AnyObject,
+    ) -> *mut NSDictionary<NSString, AnyObject>;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -102,6 +108,34 @@ pub fn power() -> Power {
     } else {
         Power::Battery
     }
+}
+
+/// How full the battery is, 0 to 1, and whether it is plugged in. Nothing on a
+/// Mac without one.
+pub fn battery() -> Option<(f32, bool)> {
+    // SAFETY: "Copy" hands over the reference, "Get" does not; each is null if
+    // there is nothing, and a dictionary or array of the types given.
+    let sources = unsafe {
+        let info = Retained::from_raw(IOPSCopyPowerSourcesInfo())?;
+        let list = Retained::from_raw(IOPSCopyPowerSourcesList(&info))?;
+        let source =
+            |s: Retained<AnyObject>| Retained::retain(IOPSGetPowerSourceDescription(&info, &s));
+        list.iter().filter_map(source).collect::<Vec<_>>()
+    };
+    let text = |d: &NSDictionary<NSString, AnyObject>, key: &str| {
+        let value = d.objectForKey(&NSString::from_str(key))?;
+        Some(value.downcast::<NSString>().ok()?.to_string())
+    };
+    let number = |d: &NSDictionary<NSString, AnyObject>, key: &str| {
+        let value = d.objectForKey(&NSString::from_str(key))?;
+        Some(value.downcast::<NSNumber>().ok()?.as_f32())
+    };
+    // Not a mouse's or an external one.
+    let inside = |d: &&Retained<_>| text(d, "Type").as_deref() == Some("InternalBattery");
+    let own = sources.iter().find(inside)?;
+    let level = number(own, "Current Capacity")? / number(own, "Max Capacity")?.max(1.0);
+    let plugged = text(own, "Power Source State").as_deref() == Some("AC Power");
+    Some((level.clamp(0.0, 1.0), plugged))
 }
 
 /// Whether nobody can be looking: the display is off, the screen is locked, or

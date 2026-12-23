@@ -33,6 +33,12 @@ pub enum Feature {
     SnowAtBottom,
     Snowballs,
     Elf,
+    /// The elf waits in a house whose windows show the battery.
+    House,
+    /// A shaken window becomes a snow globe.
+    SnowGlobe,
+    /// Notes hanging from the top of the screen.
+    Notes,
     Sleigh,
     Lights,
     /// Screenshots go straight to the lights, without the system's thumbnail.
@@ -46,7 +52,7 @@ pub enum Feature {
 }
 
 impl Feature {
-    pub const ALL: [Feature; 16] = [
+    pub const ALL: [Feature; 19] = [
         Feature::Eco,
         Feature::FallingSnow,
         Feature::SmoothSnow,
@@ -57,6 +63,9 @@ impl Feature {
         Feature::SnowAtBottom,
         Feature::Snowballs,
         Feature::Elf,
+        Feature::House,
+        Feature::SnowGlobe,
+        Feature::Notes,
         Feature::Sleigh,
         Feature::Lights,
         Feature::DirectScreenshots,
@@ -75,6 +84,9 @@ impl Feature {
             Feature::SnowPilesUp => "Snow from one window piles up on another",
             Feature::SnowOnDock => "Snow on the Dock",
             Feature::Elf => "Elf in the corner (click it to sweep snow)",
+            Feature::House => "Gingerbread house for the elf (shows the battery)",
+            Feature::SnowGlobe => "Snow globe (shake a window)",
+            Feature::Notes => "Notes on baubles at the top of the screen",
             Feature::SnowAtBottom => "Snow at the bottom of the screen",
             Feature::Snowballs => "Snowballs and snowmen (hold ⌥ and drag snow)",
             Feature::Sleigh => "Santa's sleigh",
@@ -96,6 +108,9 @@ impl Feature {
             Feature::SnowPilesUp => "snowPilesUp",
             Feature::SnowOnDock => "snowOnDock",
             Feature::Elf => "elf",
+            Feature::House => "house",
+            Feature::SnowGlobe => "snowGlobe",
+            Feature::Notes => "notes",
             Feature::SnowAtBottom => "snowAtBottom",
             Feature::Snowballs => "snowballs",
             Feature::Sleigh => "sleigh",
@@ -142,6 +157,35 @@ pub fn screenshot_folder() -> Option<String> {
     .ok()
     .map(|s| s.to_string())
     .filter(|s| !s.is_empty())
+}
+
+/// Between two notes.
+const NOTES_END: &str = "\u{1e}";
+
+/// The notes as they were saved.
+pub fn notes() -> Vec<String> {
+    let value = CFPreferencesCopyAppValue(
+        &CFString::from_static_str("noteTexts"),
+        &CFString::from_static_str(OWN),
+    );
+    let text = value.and_then(|v| v.downcast::<CFString>().ok());
+    let text = text.map(|t| t.to_string()).unwrap_or_default();
+    let notes = text.split(NOTES_END).filter(|n| !n.is_empty());
+    notes.map(String::from).collect()
+}
+
+pub fn set_notes(notes: &[String]) {
+    let app = CFString::from_static_str(OWN);
+    let text = CFString::from_str(&notes.join(NOTES_END));
+    // SAFETY: a string is a property list.
+    unsafe {
+        CFPreferencesSetAppValue(
+            &CFString::from_static_str("noteTexts"),
+            Some(text.as_ref()),
+            &app,
+        )
+    };
+    CFPreferencesAppSynchronize(&app);
 }
 
 fn read_bool(app: &'static str, key: &'static str) -> Option<bool> {

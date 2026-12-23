@@ -877,6 +877,103 @@ pub fn elf_sprite(step: usize) -> Vec<Bgra> {
     })
 }
 
+/// A glass bauble with a golden cap, with lines on it like a written note.
+#[cfg(target_os = "macos")]
+pub fn bauble_sprite(width: i32, height: i32, (r, g, b): (u8, u8, u8)) -> Vec<Bgra> {
+    let color = Rgb(r as f32, g as f32, b as f32);
+    let radius = width as f32 / 2.0 - 1.0;
+    let (cx, cy) = (width as f32 / 2.0, height as f32 - radius - 1.0);
+    let cap = cy - radius;
+    paint(width, height, |x, y| {
+        let (u, v) = ((x - cx) / radius, (y - cy) / radius);
+        let d = u.hypot(v);
+        if d > 1.0 {
+            let edge = ((1.0 - d) * radius + 1.0).clamp(0.0, 1.0);
+            let golden = y > cap - radius * 0.3 && y < cap + radius * 0.2 && u.abs() < 0.3;
+            return match golden {
+                true => Some((Rgb(222.0, 178.0, 82.0), 1.0)),
+                false => (edge > 0.0).then(|| (color.lerp(Rgb(0.0, 0.0, 0.0), 0.35), edge)),
+            };
+        }
+        let line = |at: f32, from: f32, to: f32| (v - at).abs() < 0.07 && u > from && u < to;
+        if line(-0.02, -0.5, 0.5) || line(0.28, -0.5, 0.2) {
+            return Some((Rgb(255.0, 255.0, 255.0), 0.95));
+        }
+        let shade = smoothstep(0.35, 1.1, (u - 0.25).hypot(v - 0.3) * -1.0 + 1.35);
+        let shine = 1.0 - smoothstep(0.1, 0.32, (u + 0.42).hypot(v + 0.48));
+        let dark = color.lerp(Rgb(0.0, 0.0, 0.0), 0.32 * d * d * (1.0 - shade * 0.4));
+        Some((dark.lerp(Rgb(255.0, 255.0, 255.0), 0.75 * shine), 1.0))
+    })
+}
+
+/// Size of [`house_sprite`].
+#[cfg(target_os = "macos")]
+pub const HOUSE_SIZE: (i32, i32) = (40, 44);
+
+/// A pixel-art gingerbread house with light in `lit` of its three windows, and
+/// smoke from the chimney or not.
+#[cfg(target_os = "macos")]
+pub fn house_sprite(lit: usize, smoke: bool) -> Vec<Bgra> {
+    let (w, h) = HOUSE_SIZE;
+    let outline = Rgb(66.0, 34.0, 22.0);
+    let icing = Rgb(255.0, 255.0, 255.0);
+    let light = |on: bool| if on { Rgb(255.0, 214.0, 92.0) } else { Rgb(58.0, 44.0, 48.0) };
+    let candy = [Rgb(226.0, 58.0, 58.0), Rgb(76.0, 176.0, 84.0), Rgb(250.0, 190.0, 60.0)];
+    paint(w, h, |x, y| {
+        let (x, y) = (x as i32, y as i32);
+        // From the middle, the same on both sides.
+        let m = if x < 20 { 19 - x } else { x - 20 };
+        let slope = y - 11 - m * 5 / 6;
+        let pane = |left: i32, top: i32, on: bool| {
+            let (u, v) = (x - left, y - top);
+            ((0..6).contains(&u) && (0..6).contains(&v)).then(|| match (u, v) {
+                (0 | 5, _) | (_, 0 | 5) => icing,
+                _ => light(on),
+            })
+        };
+        let puff = |cx: i32, cy: i32, r: i32| (x - cx).pow(2) + (y - cy).pow(2) <= r * r;
+        if smoke && (puff(31, 6, 2) || puff(34, 2, 2)) {
+            return Some((Rgb(222.0, 228.0, 238.0), 0.9));
+        }
+        let rgb = if y >= 42 {
+            // On the snow.
+            (m < 19).then_some(icing)
+        } else if (0..3).contains(&slope) && m < 19 {
+            Some(icing)
+        } else if slope >= 3 && y < 27 && m < 16 {
+            if m * m + (y - 21).pow(2) <= 4 {
+                Some(light(lit > 2))
+            } else if m * m + (y - 21).pow(2) <= 9 {
+                Some(icing)
+            } else {
+                Some(Rgb(150.0, 84.0, 44.0))
+            }
+        } else if (28..33).contains(&x) && (9..22).contains(&y) {
+            Some(if y < 11 { icing } else { outline })
+        } else if y >= 27 && m < 16 {
+            if m == 15 {
+                Some(outline)
+            } else if y == 27 {
+                // Candy along the eaves.
+                Some(if m % 3 == 0 { candy[(m / 3) as usize % 3] } else { icing })
+            } else if m < 4 && y >= 32 {
+                Some(match (m, y) {
+                    (3, _) | (_, 32) => icing,
+                    (2, 37) => candy[2],
+                    _ => Rgb(112.0, 52.0, 30.0),
+                })
+            } else {
+                pane(6, 31, lit > 0)
+                    .or_else(|| pane(28, 31, lit > 1))
+                    .or(Some(Rgb(190.0, 114.0, 58.0)))
+            }
+        } else {
+            None
+        };
+        rgb.map(|rgb| (rgb, 1.0))
+    })
+}
+
 /// A snowman's arms: a branch on each side with three twigs for fingers. The
 /// ball they are stuck in is in the middle and a quarter as wide as the image.
 #[cfg(target_os = "macos")]
