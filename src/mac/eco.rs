@@ -154,6 +154,14 @@ pub fn nobody_watches(eco: bool) -> bool {
     asleep || eco && idle >= AWAY.as_secs_f64() || locked()
 }
 
+/// Seconds since the left mouse button last went down, however briefly.
+pub fn since_click() -> f64 {
+    const SESSION: i32 = 0;
+    const LEFT_MOUSE_DOWN: u32 = 1;
+    // SAFETY: plain values in and out; asks for no permission.
+    unsafe { CGEventSourceSecondsSinceLastEventType(SESSION, LEFT_MOUSE_DOWN) }
+}
+
 fn locked() -> bool {
     // SAFETY: "Copy" hands over the reference; null without a session.
     let session = unsafe { Retained::from_raw(CGSessionCopyCurrentDictionary()) };

@@ -625,6 +625,9 @@ struct App {
     desktop: Desktop,
     /// Present while the Control Center is open.
     garland: Option<PanelGarland>,
+    /// Whether the last menu opened is the Control Center's own: Bluetooth, Wi-Fi
+    /// and the like open the same kind of window.
+    chose_control_center: bool,
     /// Kept alive: dropping it removes the menu bar icon.
     _status_item: Retained<NSStatusItem>,
     /// Kept alive: menu items do not retain their target.
@@ -881,6 +884,7 @@ impl App {
             notes: None,
             desktop: Desktop::new(mtm),
             garland: None,
+            chose_control_center: false,
             _status_item: status_item,
             _menu_target: target,
         }
@@ -1096,6 +1100,11 @@ impl App {
         }
 
         let mouse = NSEvent::mouseLocation();
+        // A little longer than a tick, not to miss a click between two.
+        if Feature::ControlCenter.enabled() && eco::since_click() <= dt as f64 + 0.02 {
+            let y = primary_height(self.mtm) - mouse.y;
+            self.clicked(mouse.x as f32, y as f32);
+        }
         let cursor = (
             mouse.x as f32 + CURSOR_CENTER.0,
             (primary_height(self.mtm) - mouse.y) as f32 + CURSOR_CENTER.1,
@@ -1191,9 +1200,23 @@ impl App {
         self.set_interval(interval);
     }
 
+    /// The mouse went down at a global top-left point.
+    fn clicked(&mut self, x: f32, y: f32) {
+        let monitor = self.monitors.iter().find(|m| m.bounds.contains(x, y));
+        let Some(bounds) = monitor.map(|m| m.bounds) else {
+            return;
+        };
+        if y < (bounds.top + MAX_MENU_BAR_HEIGHT) as f32 {
+            let icon = control_center_icon(menu_bar_items(bounds));
+            self.chose_control_center = icon.is_some_and(|r| r.contains(x, y));
+        } else if self.garland.is_none() {
+            self.chose_control_center = false;
+        }
+    }
+
     /// Hang tinsel on the system's open `panel`, if any.
     fn decorate(&mut self, panel: Option<Panel>) {
-        let panel = panel.filter(|_| Feature::ControlCenter.enabled());
+        let panel = panel.filter(|_| Feature::ControlCenter.enabled() && self.chose_control_center);
         if panel != self.garland.as_ref().map(PanelGarland::panel) {
             // Closes the old one first.
             self.garland = None;
@@ -1449,20 +1472,12 @@ fn enumerate_monitors(mtm: MainThreadMarker) -> Vec<Monitor> {
 /// Every normal application window on the current Space, frontmost first, and
 /// the Control Center if it is open.
 fn enumerate_windows() -> (Vec<Window>, Option<Panel>) {
-    let options =
-        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
-    let Some(list) = CGWindowListCopyWindowInfo(options, 0) else {
-        return (Vec::new(), None);
-    };
-    // SAFETY: documented to be an array of string-keyed dictionaries.
-    let list = unsafe { list.cast_unchecked::<NSDictionary<NSString, AnyObject>>() };
-    let list: &NSArray<NSDictionary<NSString, AnyObject>> = list.as_ref();
     let mut windows = Vec::new();
     let mut panel = None;
-    for info in list.iter() {
-        let Some((window, level, owner)) = parse_window(&info) else {
+    for (window, level, owner) in visible_windows() {
+        if window.rect.width() < MIN_WINDOW_SIDE || window.rect.height() < MIN_WINDOW_SIDE {
             continue;
-        };
+        }
         if level == 0 {
             windows.push(window);
         } else if panel.is_none()
@@ -1478,6 +1493,44 @@ fn enumerate_windows() -> (Vec<Window>, Option<Panel>) {
     }
     (windows, panel)
 }
+
+/// Every visible window with its level and process, frontmost first.
+fn visible_windows() -> Vec<(Window, isize, i32)> {
+    let options =
+        CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements;
+    let Some(list) = CGWindowListCopyWindowInfo(options, 0) else {
+        return Vec::new();
+    };
+    // SAFETY: documented to be an array of string-keyed dictionaries.
+    let list = unsafe { list.cast_unchecked::<NSDictionary<NSString, AnyObject>>() };
+    let list: &NSArray<NSDictionary<NSString, AnyObject>> = list.as_ref();
+    list.iter().filter_map(|info| parse_window(&info)).collect()
+}
+
+/// The Control Center's items in the menu bar of the display with `bounds`.
+fn menu_bar_items(bounds: Rect) -> Vec<Rect> {
+    visible_windows()
+        .into_iter()
+        .filter(|&(w, level, owner)| {
+            level > 0
+                && w.rect.height() < MAX_MENU_BAR_HEIGHT
+                && w.rect.top == bounds.top
+                && contains(bounds, w.rect)
+                && is_control_center(owner)
+        })
+        .map(|(w, ..)| w.rect)
+        .collect()
+}
+
+/// The icon of the Control Center itself, which macOS keeps next to the clock,
+/// the last of its `items`.
+fn control_center_icon(mut items: Vec<Rect>) -> Option<Rect> {
+    items.sort_by_key(|r| std::cmp::Reverse(r.left));
+    items.get(1).copied()
+}
+
+/// Taller than any menu bar, also beside a notch.
+const MAX_MENU_BAR_HEIGHT: i32 = 50;
 
 /// The Control Center's other windows are its items in the menu bar.
 const MIN_PANEL_HEIGHT: i32 = 150;
@@ -1499,7 +1552,7 @@ fn is_control_center(process: i32) -> bool {
 
 /// A `CGWindowList` entry as a [`Window`], its level (0 for normal ones; menus,
 /// the Dock and our overlays are higher) and its process. `None` if it is
-/// invisible or tiny.
+/// invisible.
 fn parse_window(info: &NSDictionary<NSString, AnyObject>) -> Option<(Window, isize, i32)> {
     let number = |dict: &NSDictionary<NSString, AnyObject>, key: &NSString| {
         Some(
@@ -1538,8 +1591,7 @@ fn parse_window(info: &NSDictionary<NSString, AnyObject>) -> Option<(Window, isi
     };
     let level = number(info, ns_string!("kCGWindowLayer"))? as isize;
     let owner = number(info, ns_string!("kCGWindowOwnerPID"))? as i32;
-    (rect.width() >= MIN_WINDOW_SIDE && rect.height() >= MIN_WINDOW_SIDE)
-        .then_some((window, level, owner))
+    Some((window, level, owner))
 }
 
 /// Whether two rectangles share any area.
@@ -1626,6 +1678,16 @@ mod tests {
             id,
             rect: Rect::new(left, top, right, bottom),
         }
+    }
+
+    #[test]
+    fn tinsel_is_for_the_control_center_icon_only() {
+        let item = |left, width| Rect::new(left, 0, left + width, 30);
+        let (bluetooth, wifi) = (item(1323, 32), item(1426, 38));
+        let (icon, clock) = (item(1605, 42), item(1647, 145));
+        let found = control_center_icon(vec![bluetooth, icon, clock, wifi]);
+        assert_eq!(found, Some(icon));
+        assert_eq!(control_center_icon(vec![clock]), None);
     }
 
     #[test]
