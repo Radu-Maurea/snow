@@ -739,7 +739,7 @@ pub fn elf_sprite(step: usize) -> Vec<Bgra> {
         "KKKSSSSKSSKSSK.",
         "KSSSSSSKSSKSSK.",
         ".KKSPPSSSSPSSK.",
-        "...KSSSKKKSSK..",
+        "...KSSSSKKSSK..",
         "....KKSSSSKK...",
         "...KGGGGGGGK...",
         "..KGGGGGGGGGSK.",

@@ -45,8 +45,8 @@ const MAX_SPLATS: usize = 12;
 const GENTLE_SPEED: f32 = 260.0;
 const SNOWMAN_RADIUS: f32 = 9.0;
 
-/// How far from the middle of a snowman the next ball may be let go.
-const STACK_REACH: f32 = 16.0;
+/// How far beside a snowman the next ball may be let go.
+const STACK_REACH: f32 = 8.0;
 
 /// Snowmen at once; the oldest falls apart.
 const MAX_SNOWMEN: usize = 8;
@@ -339,8 +339,9 @@ impl Snowballs {
         let (p, r) = (ball.pos, ball.radius());
         let unfinished = self.snowmen.iter_mut().find(|s| {
             s.balls.len() < 3
-                && (s.foot.x - p.x).abs() <= STACK_REACH
-                && (0.0..=r).contains(&(p.y + r - (s.foot.y - s.heights().1)))
+                && (s.foot.x - p.x).abs() <= STACK_REACH + s.balls[0].1
+                // Also one let go too low, next to the others.
+                && (s.foot.y - s.heights().1..=s.foot.y + r).contains(&(p.y + r))
         });
         if let Some(snowman) = unfinished {
             snowman.balls.push((ball.layer, r));
@@ -586,6 +587,10 @@ mod tests {
                     airborne: 0.0,
                     gentle: true,
                 });
+                // The last one is let go too low.
+                if i == 2 {
+                    balls.flying[0].pos.y = if on.is_some() { 295.0 } else { 595.0 };
+                }
                 step(&mut balls, &root, &mut field, &[window], 60);
                 assert!(balls.flying.is_empty() && balls.snowmen.len() == 1);
                 assert_eq!(balls.snowmen[0].balls.len(), i + 1);
