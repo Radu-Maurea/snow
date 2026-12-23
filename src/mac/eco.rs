@@ -138,9 +138,9 @@ pub fn battery() -> Option<(f32, bool)> {
     Some((level.clamp(0.0, 1.0), plugged))
 }
 
-/// Whether nobody can be looking: the display is off, the screen is locked, or
-/// there was no input for a while.
-pub fn nobody_watches() -> bool {
+/// Whether nobody can be looking: the display is off, the screen is locked or,
+/// in `eco` mode, there was no input for a while.
+pub fn nobody_watches(eco: bool) -> bool {
     /// The user's session, and any kind of event.
     const SESSION: i32 = 0;
     const ANY_EVENT: u32 = u32::MAX;
@@ -151,7 +151,7 @@ pub fn nobody_watches() -> bool {
             CGEventSourceSecondsSinceLastEventType(SESSION, ANY_EVENT),
         )
     };
-    asleep || idle >= AWAY.as_secs_f64() || locked()
+    asleep || eco && idle >= AWAY.as_secs_f64() || locked()
 }
 
 fn locked() -> bool {

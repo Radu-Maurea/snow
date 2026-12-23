@@ -53,8 +53,9 @@ and notes, and decorations:
 
 - **Eco** (on at first): snow falls for 15 seconds every 2 minutes, with Santa,
   and whenever the desktop is uncovered. Settled snow stays. On battery it falls
-  as on Low, in Low Power Mode not at all, and nothing moves while the display is
-  off, the screen is locked or there was no input for 3 minutes.
+  as on Low, in Low Power Mode not at all, and nothing moves after 3 minutes without
+  input. With or without Eco nothing moves while the display is off or the screen is
+  locked.
 - **Amount of falling snow**: Low, Medium, High or Ultra, the same setting as in
   the settings window.
 - **Smooth snowfall** (on at first): snow moves 30 times a second. How often it

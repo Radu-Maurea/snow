@@ -44,6 +44,7 @@ mod tags;
 mod wraps;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -1018,17 +1019,23 @@ impl App {
             self.apply_features();
         }
 
-        let rescan = self.last_scan.is_none_or(|t| now - t >= RESCAN_INTERVAL);
-        if rescan && self.eco {
-            self.away = eco::nobody_watches();
+        // While the mouse rests, windows rarely change.
+        let scan_interval = match now - self.last_moved < LINGER {
+            true => RESCAN_INTERVAL,
+            false => QUIET_INTERVAL,
+        };
+        let rescan = self.last_scan.is_none_or(|t| now - t >= scan_interval);
+        if rescan {
+            self.away = eco::nobody_watches(self.eco);
             if self.away {
                 self.last_scan = Some(now);
                 self.set_interval(AWAY_INTERVAL);
                 return;
             }
-            if self
-                .last_power_check
-                .is_none_or(|t| now - t >= POWER_CHECK_INTERVAL)
+            if self.eco
+                && self
+                    .last_power_check
+                    .is_none_or(|t| now - t >= POWER_CHECK_INTERVAL)
             {
                 self.last_power_check = Some(now);
                 let power = eco::power();
@@ -1465,11 +1472,18 @@ fn enumerate_windows() -> (Vec<Window>, Option<Panel>) {
 const MIN_PANEL_HEIGHT: i32 = 150;
 
 fn is_control_center(process: i32) -> bool {
-    let id = ns_string!("com.apple.controlcenter");
-    NSRunningApplication::runningApplicationsWithBundleIdentifier(id)
-        .iter()
-        // SAFETY: takes nothing and returns a `pid_t`.
-        .any(|app| process == unsafe { msg_send![&app, processIdentifier] })
+    thread_local! {
+        /// What was found out: asking took half of all the time this app used.
+        static KNOWN: RefCell<HashMap<i32, bool>> = RefCell::default();
+    }
+    let ask = || {
+        let id = ns_string!("com.apple.controlcenter");
+        NSRunningApplication::runningApplicationsWithBundleIdentifier(id)
+            .iter()
+            // SAFETY: takes nothing and returns a `pid_t`.
+            .any(|app| process == unsafe { msg_send![&app, processIdentifier] })
+    };
+    KNOWN.with_borrow_mut(|known| *known.entry(process).or_insert_with(ask))
 }
 
 /// A `CGWindowList` entry as a [`Window`], its level (0 for normal ones; menus,
