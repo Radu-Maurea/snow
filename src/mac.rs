@@ -912,6 +912,7 @@ impl App {
             simulate_snowfall: false,
             snow_on_windows: Feature::SnowOnWindows.enabled(),
             snow_on_floor: Feature::SnowAtBottom.enabled(),
+            loose_snow_settles: true,
             fall_speed: sim::Config::default().fall_speed * pace,
             ..settings.to_sim_config()
         }

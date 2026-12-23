@@ -30,6 +30,8 @@ fn drop_flake(field: &mut SnowField, x: f32, y: f32) {
         terminal_speed: 90.0,
         debris: false,
         crystal: false,
+        from: 0,
+        snow: 0.0,
     });
 }
 
@@ -468,6 +470,8 @@ fn gravity_brings_an_upward_flung_flake_back_down() {
         terminal_speed: 90.0,
         debris: false,
         crystal: false,
+        from: 0,
+        snow: 0.0,
     });
     let mut min_y = 300.0f32;
     let mut turned = false;
@@ -496,6 +500,8 @@ fn falling_speed_settles_at_the_terminal_speed() {
         terminal_speed: 90.0,
         debris: false,
         crystal: false,
+        from: 0,
+        snow: 0.0,
     });
     for _ in 0..200 {
         field.step(0.02);
@@ -514,6 +520,8 @@ fn flakes_flung_above_the_screen_are_culled() {
         terminal_speed: 90.0,
         debris: false,
         crystal: false,
+        from: 0,
+        snow: 0.0,
     });
     field.step(0.01);
     assert_eq!(field.active_count(), 0);
@@ -647,4 +655,97 @@ fn snow_settles_only_where_it_is_wanted() {
         assert_eq!(field.windows[0].piles.iter().any(|&h| h > 0.0), on_windows);
         assert_eq!(field.ground.iter().any(|&h| h > 0.0), on_floor);
     }
+}
+
+// --- Loose snow that settles ---------------------------------------------------
+
+/// Two windows side by side with full piles, the left one in front.
+fn settling_pair() -> SnowField {
+    let cfg = Config {
+        simulate_snowfall: false,
+        loose_snow_settles: true,
+        ..Config::default()
+    };
+    let mut field = SnowField::new_seeded(1000.0, 800.0, cfg, 7);
+    field.set_windows(&pair(100, 500));
+    for _ in 0..200 {
+        field.step(0.1);
+    }
+    field
+}
+
+fn pair(left: i32, right: i32) -> [Window; 2] {
+    [
+        Window {
+            id: 1,
+            rect: Rect::new(left, 200, right, 500),
+        },
+        Window {
+            id: 2,
+            rect: Rect::new(560, 300, 960, 600),
+        },
+    ]
+}
+
+#[test]
+fn a_shrinking_window_loses_only_the_snow_on_the_part_that_goes() {
+    // From the right, in small steps like a drag.
+    let mut field = settling_pair();
+    let full = field.window_pile_at(1, 300.0);
+    assert!(full > 5.0);
+    for right in (400..500).rev().step_by(3) {
+        field.set_windows(&pair(100, right));
+    }
+    assert!(field.window_pile_at(1, 300.0) == full && field.active_count() > 10);
+    assert!(field.flakes.iter().all(|f| f.pos.x > 390.0));
+
+    // From the left.
+    let mut field = settling_pair();
+    for left in (100..200).step_by(3) {
+        field.set_windows(&pair(left, 500));
+    }
+    assert!(field.window_pile_at(1, 300.0) == full && field.active_count() > 10);
+    assert!(field.flakes.iter().all(|f| f.pos.x < 210.0));
+}
+
+#[test]
+fn a_window_pushed_towards_another_spills_snow_onto_it() {
+    let mut field = settling_pair();
+    let before = field.window_pile_at(2, 600.0);
+    let total = |f: &SnowField| f.windows.iter().find(|w| w.id == 2).unwrap().piles.iter().sum::<f32>();
+    let had = total(&field);
+    for i in 0..20 {
+        field.set_windows(&pair(100 + i * 5, 500 + i * 5));
+        field.step(0.016);
+    }
+    for _ in 0..100 {
+        field.step(0.05);
+    }
+    assert!(total(&field) > had + 10.0);
+    assert!(before <= field.cfg.dusting_cap);
+
+    // Pushed away from it, nothing spills.
+    let mut field = settling_pair();
+    for i in 0..15 {
+        field.set_windows(&pair(100 - i * 5, 500 - i * 5));
+    }
+    assert_eq!(field.active_count(), 0);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn swept_snow_stays_away_for_a_while() {
+    let mut field = settling_pair();
+    let (left, right) = field.snowy_span(Some(1)).unwrap();
+    assert!(left < 110.0 && right > 490.0);
+    field.sweep(Some(1), left, right, 1.0);
+    for _ in 0..100 {
+        field.step(0.1);
+    }
+    assert_eq!(field.snowy_span(Some(1)), None);
+    assert!(field.snowy_span(None).is_some() && field.snowy_span(Some(9)).is_none());
+    for _ in 0..800 {
+        field.step(0.1);
+    }
+    assert!(field.snowy_span(Some(1)).is_some());
 }

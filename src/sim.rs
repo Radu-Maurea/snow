@@ -102,6 +102,28 @@ const EDGE_SHOULDER_BUCKETS: f32 = 3.0;
 /// window. `0.0` tapers all the way down to the window top.
 const EDGE_SHOULDER_MIN_FRACTION: f32 = 0.0;
 
+/// Snow one loose flake carries, as the height it adds to a bucket.
+const FLAKE_SNOW: f32 = 3.0;
+
+/// How quickly loose snow that settles loses its sideways push, per second.
+const DRAG: f32 = 1.5;
+
+/// How much snow slides off the leading end of a window pushed towards another:
+/// height per pixel moved, over this many buckets.
+const SPILL_RATE: f32 = 0.1;
+const SPILL_BUCKETS: usize = 12;
+
+/// Snow can hop onto a window whose top is this much higher.
+const SPILL_RISE: i32 = 60;
+
+/// Seconds before snow gathers again where it was swept away.
+#[cfg(target_os = "macos")]
+const SWEPT_SECONDS: f32 = 60.0;
+
+/// The [`Window::id`] of the macOS Dock, which has a switch of its own and so
+/// ignores [`Config::snow_on_windows`].
+pub const DOCK: u64 = u64::MAX;
+
 /// Tunable parameters controlling how the snow looks and moves.
 #[derive(Clone, Copy, Debug)]
 pub struct Config {
@@ -131,6 +153,10 @@ pub struct Config {
     /// Whether snow settles on windows, and on the floor.
     pub snow_on_windows: bool,
     pub snow_on_floor: bool,
+    /// Whether loose snow comes to rest on the windows it falls on. Then a window
+    /// that shrinks also keeps the snow on the part that is left, and one pushed
+    /// towards another spills snow onto it.
+    pub loose_snow_settles: bool,
 }
 
 impl Default for Config {
@@ -148,6 +174,7 @@ impl Default for Config {
             simulate_snowfall: true,
             snow_on_windows: true,
             snow_on_floor: true,
+            loose_snow_settles: false,
         }
     }
 }
@@ -171,6 +198,10 @@ pub struct Snowflake {
     pub debris: bool,
     /// Drawn as a six-armed crystal instead of a round dot.
     pub crystal: bool,
+    /// Id of the window it came off, where it does not settle again, or 0.
+    pub from: u64,
+    /// Height it adds to a bucket of the window it settles on.
+    pub snow: f32,
 }
 
 /// A top-level application window as the simulation sees it.
@@ -244,6 +275,8 @@ struct WindowSnow {
     piles: Vec<f32>,
     /// Seconds since this pile started gathering.
     elapsed: f32,
+    /// How far the left edge moved past whole buckets while resizing.
+    slid: f32,
 }
 
 impl WindowSnow {
@@ -254,12 +287,38 @@ impl WindowSnow {
             anchor_size: (w.rect.width(), w.rect.height()),
             piles: vec![0.0; bucket_count(w.rect.width() as f32)],
             elapsed: 0.0,
+            slid: 0.0,
         }
     }
 
     /// Center x of bucket `i`, in monitor-local pixels.
     fn bucket_center_x(&self, i: usize) -> f32 {
         self.rect.left as f32 + (i as f32 + 0.5) * BUCKET_PX
+    }
+
+    /// Fit the snow to a resized window. Returns the columns that are gone, as
+    /// their center x and height.
+    fn fit(&mut self, rect: Rect) -> Vec<(f32, f32)> {
+        let mut lost = Vec::new();
+        if rect.right == self.rect.right {
+            self.slid += (rect.left - self.rect.left) as f32;
+            let whole = (self.slid / BUCKET_PX).trunc();
+            self.slid -= whole * BUCKET_PX;
+            if whole >= 0.0 {
+                let gone = (whole as usize).min(self.piles.len());
+                lost.extend((0..gone).map(|i| (self.bucket_center_x(i), self.piles[i])));
+                self.piles.drain(..gone);
+            } else {
+                let more = vec![0.0; -whole as usize];
+                self.piles.splice(0..0, more);
+            }
+        }
+        self.rect = rect;
+        self.anchor_size = (rect.width(), rect.height());
+        let count = bucket_count(rect.width() as f32);
+        lost.extend((count..self.piles.len()).map(|i| (self.bucket_center_x(i), self.piles[i])));
+        self.piles.resize(count, 0.0);
+        lost
     }
 
     fn resized_to(&self, rect: &Rect) -> bool {
@@ -282,6 +341,34 @@ fn shoulder_fraction(dist: usize) -> f32 {
     let eased = t * t * (3.0 - 2.0 * t);
     let min = EDGE_SHOULDER_MIN_FRACTION.clamp(0.0, 1.0);
     min + (1.0 - min) * eased
+}
+
+/// Let loose flake `f`, which fell from `from_y`, join the snow on the visible
+/// top edge it crossed, if any.
+fn settle(windows: &mut [WindowSnow], f: &Snowflake, from_y: f32, max_pile: f32) -> bool {
+    let x = f.pos.x;
+    let landed = (0..windows.len()).find_map(|i| {
+        let w = &windows[i];
+        let top = w.rect.top as f32;
+        let offset = x - w.rect.left as f32;
+        if w.id == f.from || offset < 0.0 || x >= w.rect.right as f32 {
+            return None;
+        }
+        let k = ((offset / BUCKET_PX) as usize).min(w.piles.len() - 1);
+        let crossed = from_y < top && f.pos.y + f.radius >= top - w.piles[k];
+        let hidden = windows[..i].iter().any(|w| w.rect.contains(x, top - 0.5));
+        (crossed && !hidden).then_some((i, k))
+    });
+    let Some((i, k)) = landed else {
+        return false;
+    };
+    // Spread a little, so it does not build up in spikes.
+    let piles = &mut windows[i].piles;
+    let last = piles.len() - 1;
+    for (k, part) in [(k, 0.5), (k.saturating_sub(1), 0.25), ((k + 1).min(last), 0.25)] {
+        piles[k] = (piles[k] + f.snow * part).min(max_pile);
+    }
+    true
 }
 
 /// The per-monitor snow simulation.
@@ -427,11 +514,18 @@ impl SnowField {
                 continue;
             };
             let mut snow = previous.swap_remove(pos);
-            if snow.resized_to(&w.rect) {
+            if self.cfg.loose_snow_settles && snow.resized_to(&w.rect) {
+                let lost = snow.fit(w.rect);
+                self.tumble(lost, w.rect.top as f32, w.id);
+            } else if snow.resized_to(&w.rect) {
                 self.shake_off(&snow);
                 snow = WindowSnow::new(w);
             } else {
+                let moved = w.rect.left - snow.rect.left;
                 snow.rect = w.rect;
+                if self.cfg.loose_snow_settles && moved != 0 {
+                    self.spill(&mut snow, moved, windows);
+                }
                 snow.piles.resize(bucket_count(w.rect.width() as f32), 0.0);
             }
             next.push(snow);
@@ -532,6 +626,8 @@ impl SnowField {
             // Only the larger flakes (radius over 2, about 60% of them) can be
             // crystals; scale the chance so CRYSTAL_CHANCE holds overall.
             crystal: radius > 2.0 && self.rng.f32() < CRYSTAL_CHANCE / 0.6,
+            from: 0,
+            snow: 0.0,
         };
         self.flakes.push(flake);
     }
@@ -564,11 +660,19 @@ impl SnowField {
 
     /// Add a loose flake at `pos` moving with `vel`, unless [`MAX_DEBRIS`] are
     /// already in flight. `debris` is the current loose-flake count, updated.
-    fn push_debris(&mut self, debris: &mut usize, pos: Vec2, vel: Vec2, radius: f32) {
+    /// It carries `snow` from the window `from`.
+    fn push_debris(
+        &mut self,
+        debris: &mut usize,
+        pos: Vec2,
+        vel: Vec2,
+        (from, snow): (u64, f32),
+    ) {
         if *debris >= MAX_DEBRIS {
             return;
         }
         *debris += 1;
+        let radius = 1.5 + self.rng.f32();
         let drift_phase = self.rng.f32() * std::f32::consts::TAU;
         let terminal_speed = self.random_fall_speed();
         self.flakes.push(Snowflake {
@@ -579,19 +683,65 @@ impl SnowField {
             terminal_speed,
             debris: true,
             crystal: false,
+            from,
+            snow,
         });
+    }
+
+    /// Let snow slide off the leading end of a window that `moved` sideways
+    /// towards another of `windows` (frontmost first), and onto that one.
+    fn spill(&mut self, snow: &mut WindowSnow, moved: i32, windows: &[Window]) {
+        let (rect, n) = (snow.rect, snow.piles.len());
+        let direction = moved.signum() as f32;
+        let edge = if moved > 0 { rect.right } else { rect.left } as f32;
+        let landing = edge + direction * 40.0;
+        // The one whose top edge shows there.
+        let next_to = windows.iter().enumerate().find(|(i, w)| {
+            let top = w.rect.top as f32;
+            w.id != snow.id
+                && (w.rect.left as f32..w.rect.right as f32).contains(&landing)
+                && w.rect.top >= rect.top - SPILL_RISE
+                && !windows[..*i].iter().any(|f| f.rect.contains(landing, top - 0.5))
+        });
+        let Some((_, next_to)) = next_to else {
+            return;
+        };
+        let most = SPILL_RATE * moved.abs() as f32;
+        let mut slid = 0.0;
+        for i in 0..SPILL_BUCKETS.min(n) {
+            let pile = &mut snow.piles[if moved > 0 { n - 1 - i } else { i }];
+            let loss = pile.min(most);
+            *pile -= loss;
+            slid += loss;
+        }
+        let rise = (rect.top - next_to.rect.top).max(0) as f32;
+        let hop = (2.0 * GRAVITY * (rise + 14.0)).sqrt();
+        let mut debris = self.debris_count();
+        // The fraction decides by chance, so slow moves spill just as much.
+        for _ in 0..(slid / FLAKE_SNOW + self.rng.f32()) as usize {
+            let pos = Vec2::new(edge - direction * self.rng.f32() * 16.0, rect.top as f32 - 4.0);
+            let vel = Vec2::new(direction * (50.0 + self.rng.f32() * 90.0), -hop);
+            self.push_debris(&mut debris, pos, vel, (snow.id, FLAKE_SNOW));
+        }
     }
 
     /// Turn a window's snow into flakes that tumble off its top edge.
     fn shake_off(&mut self, snow: &WindowSnow) {
+        let columns: Vec<_> = (0..snow.piles.len())
+            .map(|i| (snow.bucket_center_x(i), snow.piles[i]))
+            .collect();
+        self.tumble(columns, snow.rect.top as f32, snow.id);
+    }
+
+    /// Turn `columns` of snow (center x and height) at the `top` edge of window
+    /// `from` into flakes.
+    fn tumble(&mut self, columns: Vec<(f32, f32)>, top: f32, from: u64) {
         let strength = self.cfg.shake_strength;
-        let top = snow.rect.top as f32;
         let mut debris = self.debris_count();
-        for (i, &h) in snow.piles.iter().enumerate() {
+        for (x, h) in columns {
             if h <= 0.0 {
                 continue;
             }
-            let x = snow.bucket_center_x(i);
             if x < 0.0 || x >= self.width {
                 continue;
             }
@@ -602,8 +752,8 @@ impl SnowField {
                 let vx = (self.rng.f32() * 2.0 - 1.0) * strength;
                 let vy = -self.rng.f32() * strength * 0.5;
                 let pos = Vec2::new(x + (self.rng.f32() - 0.5) * BUCKET_PX, top - h);
-                let radius = 1.5 + self.rng.f32();
-                self.push_debris(&mut debris, pos, Vec2::new(vx, vy), radius);
+                let carried = (from, h / count as f32);
+                self.push_debris(&mut debris, pos, Vec2::new(vx, vy), carried);
             }
         }
     }
@@ -691,6 +841,9 @@ impl SnowField {
         let wind = self.cfg.wind;
         let time = self.time;
         let width = self.width;
+        let settles = self.cfg.loose_snow_settles;
+        let max_pile = self.cfg.max_pile;
+        let windows = &mut self.windows;
         let ground = &self.ground;
         let falling_in_bucket = &mut self.falling_in_bucket;
         falling_in_bucket.fill(!self.cfg.simulate_snowfall);
@@ -698,7 +851,13 @@ impl SnowField {
         // Flakes fall behind windows all the way to the floor (raised by the
         // snow already there), where they are retired.
         self.flakes.retain_mut(|f| {
-            f.vel.x = wind * (time * 0.8 + f.drift_phase).sin();
+            let drift = wind * (time * 0.8 + f.drift_phase).sin();
+            if settles && f.debris {
+                f.vel.x += (drift - f.vel.x) * (DRAG * dt).min(1.0);
+            } else {
+                f.vel.x = drift;
+            }
+            let from_y = f.pos.y;
             // Gravity, clamped to the flake's own terminal speed: normal snow
             // keeps its pace while anything flung upward arcs back down.
             f.vel.y = (f.vel.y + GRAVITY * dt).min(f.terminal_speed);
@@ -706,6 +865,9 @@ impl SnowField {
             f.pos.y += f.vel.y * dt;
 
             if f.pos.y + f.radius < -TOP_CULL_MARGIN_PX {
+                return false;
+            }
+            if settles && f.debris && f.vel.y > 0.0 && settle(windows, f, from_y, max_pile) {
                 return false;
             }
             let b = ((f.pos.x / BUCKET_PX) as usize).min(ground.len() - 1);
@@ -718,7 +880,7 @@ impl SnowField {
 
         self.grow_piles(dt);
         if !self.cfg.snow_on_windows {
-            for w in &mut self.windows {
+            for w in self.windows.iter_mut().filter(|w| w.id != DOCK) {
                 w.piles.fill(0.0);
             }
         }
@@ -798,7 +960,7 @@ impl SnowField {
         };
 
         let all = self.windows.len();
-        // (position, velocity, pile height knocked loose)
+        // (position, velocity, pile height knocked loose, window)
         let mut spawned = Vec::new();
         for b in 0..self.ground.len() {
             let h = self.ground[b];
@@ -811,7 +973,7 @@ impl SnowField {
                 continue;
             }
             if let Some(vel) = fling(x, y) {
-                spawned.push((Vec2::new(x, y), vel, h));
+                spawned.push((Vec2::new(x, y), vel, h, 0));
                 self.ground[b] = 0.0;
             }
         }
@@ -827,22 +989,23 @@ impl SnowField {
                 }
                 let y = self.windows[i].rect.top as f32 - h;
                 if let Some(vel) = fling(x, y) {
-                    spawned.push((Vec2::new(x, y), vel, h));
+                    spawned.push((Vec2::new(x, y), vel, h, self.windows[i].id));
                     self.windows[i].piles[k] = 0.0;
                 }
             }
         }
         let mut debris = self.debris_count();
-        for (pos, vel, h) in spawned {
+        for (pos, vel, h, from) in spawned {
             // One flake per few pixels of snow, like a shaken-off pile.
-            for _ in 0..1 + (h / 4.0) as usize {
+            let count = 1 + (h / 4.0) as usize;
+            for _ in 0..count {
                 let jitter = Vec2::new(
                     (self.rng.f32() - 0.5) * strength * 0.4,
                     -self.rng.f32() * strength * 0.2,
                 );
                 let pos = Vec2::new(pos.x + (self.rng.f32() - 0.5) * BUCKET_PX, pos.y);
-                let radius = 1.5 + self.rng.f32();
-                self.push_debris(&mut debris, pos, Vec2::new(vel.x + jitter.x, vel.y + jitter.y), radius);
+                let vel = Vec2::new(vel.x + jitter.x, vel.y + jitter.y);
+                self.push_debris(&mut debris, pos, vel, (from, h / count as f32));
             }
         }
     }
@@ -891,6 +1054,86 @@ impl SnowField {
                 std::mem::take(pile) * BUCKET_PX
             })
             .sum()
+    }
+
+    #[cfg(target_os = "macos")]
+    fn pile_index(&self, on: Option<u64>) -> Option<usize> {
+        self.windows.iter().position(|w| Some(w.id) == on)
+    }
+
+    /// Height of the top edge of a window, or of the floor (`None`), if it is
+    /// there.
+    #[cfg(target_os = "macos")]
+    pub fn surface_y(&self, on: Option<u64>) -> Option<f32> {
+        match on {
+            None => Some(self.floor),
+            Some(_) => self.pile_index(on).map(|i| self.windows[i].rect.top as f32),
+        }
+    }
+
+    /// From where to where there is visible snow on a surface.
+    #[cfg(target_os = "macos")]
+    pub fn snowy_span(&self, on: Option<u64>) -> Option<(f32, f32)> {
+        let mut snowy: Vec<f32> = match on {
+            None => (0..self.ground.len())
+                .filter(|&b| self.ground[b] >= MIN_KNOCK_PX)
+                .map(|b| (b as f32 + 0.5) * BUCKET_PX)
+                .filter(|&x| !self.covered_by_front(self.windows.len(), x, self.floor - 0.5))
+                .collect(),
+            Some(_) => {
+                let i = self.pile_index(on)?;
+                let w = &self.windows[i];
+                (0..w.piles.len())
+                    .filter(|&k| w.piles[k] >= MIN_KNOCK_PX)
+                    .map(|k| w.bucket_center_x(k))
+                    .filter(|&x| x >= 0.0 && x < self.width && self.top_visible(i, x))
+                    .collect()
+            }
+        };
+        let last = snowy.pop()?;
+        Some((snowy.first().copied().unwrap_or(last), last))
+    }
+
+    /// Sweep away the snow between `left` and `right` on a surface, towards
+    /// `direction`. Nothing gathers on that surface for a while.
+    #[cfg(target_os = "macos")]
+    pub fn sweep(&mut self, on: Option<u64>, left: f32, right: f32, direction: f32) {
+        let mut swept = Vec::new();
+        let mut take = |x: f32, pile: &mut f32| {
+            if (left..=right).contains(&x) && *pile > 0.0 {
+                swept.push((x, std::mem::take(pile)));
+            }
+        };
+        let base = match self.pile_index(on) {
+            Some(i) => {
+                let w = &mut self.windows[i];
+                w.elapsed = -SWEPT_SECONDS;
+                let first = w.rect.left as f32 + 0.5 * BUCKET_PX;
+                for (k, pile) in w.piles.iter_mut().enumerate() {
+                    take(first + k as f32 * BUCKET_PX, pile);
+                }
+                w.rect.top as f32
+            }
+            None if on.is_none() => {
+                self.ground_elapsed = -SWEPT_SECONDS;
+                for (b, pile) in self.ground.iter_mut().enumerate() {
+                    take((b as f32 + 0.5) * BUCKET_PX, pile);
+                }
+                self.floor
+            }
+            None => return,
+        };
+        let mut debris = self.debris_count();
+        for (x, h) in swept {
+            for _ in 0..1 + (h / 4.0) as usize {
+                let vel = Vec2::new(
+                    direction * (60.0 + self.rng.f32() * 120.0),
+                    -80.0 - self.rng.f32() * 120.0,
+                );
+                // It carries nothing: swept snow is not to pile up elsewhere.
+                self.push_debris(&mut debris, Vec2::new(x, base - h), vel, (on.unwrap_or(0), 0.0));
+            }
+        }
     }
 
     /// Width, and height of the floor.
